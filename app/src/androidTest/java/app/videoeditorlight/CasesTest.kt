@@ -24,7 +24,8 @@ class CasesTest {
                 }, what.endsWith(" mute"))
                 val file = File(out, "$name.mp4").apply { delete() }
                 val began = System.nanoTime()
-                val made = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_CREATE).use { export(source, edit, it.fileDescriptor, { false }, {}) }
+                var pictures = 0                             // the memory clean-up comes all the time: it once froze the picture
+                val made = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_CREATE).use { export(source, edit, it.fileDescriptor, { false }, { if (++pictures % 15 == 0) System.gc() }) }
                 Log.i("Case", "$name ${if (made.copied) "copied" else "encoded"} ${if (made.silent) "silent" else "sound"} ${(System.nanoTime() - began) / 1_000_000} ms label=${source.copies(edit.kept)} rate=${source.rate} shuffled=${source.shuffled} keys=${source.keys.take(4)} first=${source.first} micros=${source.micros}")
             } catch (e: Throwable) { Log.e("Case", "$name failed", e); failed += "$name: $e" }
         }
