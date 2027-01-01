@@ -1,0 +1,8 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+*.apk
+*.pem
+e2e-out/
+__pycache__/

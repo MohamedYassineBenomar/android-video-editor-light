@@ -1,0 +1,516 @@
+package app.videoeditorlight
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.MediaStore
+import android.util.Log
+import android.view.Choreographer
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.RenderersFactory
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.mkv.MatroskaExtractor
+import androidx.media3.extractor.mp4.FragmentedMp4Extractor
+import androidx.media3.extractor.mp4.Mp4Extractor
+import androidx.media3.extractor.text.SubtitleParser
+import java.util.Locale
+import kotlin.concurrent.thread
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+const val INK = 0xFF0F1316.toInt()
+const val PANEL = 0xFF1C2329.toInt()
+const val WHITE = 0xFFF2F4F5.toInt()
+const val GREY = 0xFF94A1AB.toInt()
+const val ACCENT = 0xFF4ADEB0.toInt()
+const val YELLOW = 0xFFFFD54A.toInt()
+const val RED = 0xFFFF6B6B.toInt()
+val BOLD: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+private val SPEEDS = floatArrayOf(.1f, .25f, .5f, 1f, 1.5f, 2f, 3f)
+
+/** What lies on the table. Stays while the app is alive, also when the screen is closed. */
+private object Desk {
+    var film: Film? = null
+    var edit: Edit? = null
+    val before = ArrayDeque<Edit>()
+    var at = 0L
+    var selected = 0
+    var mark = -1L                                           // the last cut
+    var thumbs: Array<Bitmap?> = emptyArray()
+    var turn = 0                                             // counts the films, so that a slow thread does not disturb the next one
+}
+
+class MainActivity : Activity() {
+    private lateinit var welcome: View
+    private lateinit var editor: View
+    private lateinit var message: TextView
+    private lateinit var screen: Screen
+    private lateinit var timeline: Timeline
+    private lateinit var clockText: TextView
+    private lateinit var note: TextView
+    private lateinit var playButton: ImageView
+    private lateinit var undoButton: View
+    private lateinit var removeTool: TextView
+    private lateinit var muteTool: TextView
+    private lateinit var saveButton: TextView
+    private lateinit var actions: View
+    private lateinit var working: View
+    private lateinit var bar: ProgressBar
+    private lateinit var percent: TextView
+    private val chips = ArrayList<TextView>()
+    private val tools = ArrayList<View>()
+    private var player: ExoPlayer? = null
+    private var shown = false
+    @Volatile private var picture = -1L                      // the time of the picture on the screen
+    private val dp by lazy { resources.displayMetrics.density }
+    private fun dp(n: Int) = (n * dp).roundToInt()
+
+    // ---------------------------------------------------------------- comings and goings
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        setContentView(build())
+        if (state == null) receive(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); receive(intent) }
+
+    override fun onStart() {
+        super.onStart()
+        shown = true
+        Work.changed = ::refresh
+        start(); refresh()
+        Choreographer.getInstance().postFrameCallback(tick)
+    }
+
+    override fun onStop() {
+        shown = false
+        Work.changed = null
+        player?.release(); player = null
+        super.onStop()
+    }
+
+    private fun receive(intent: Intent?) {
+        @Suppress("DEPRECATION") val uri = when (intent?.action) {
+            Intent.ACTION_SEND -> intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            Intent.ACTION_VIEW, Intent.ACTION_EDIT -> intent.data
+            else -> null
+        } ?: return
+        open(uri)
+    }
+
+    private fun choose() {
+        if (Work.busy) return
+        val intent = if (Build.VERSION.SDK_INT >= 33) Intent(MediaStore.ACTION_PICK_IMAGES).setType("video/*")
+        else Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("video/*")
+        try { @Suppress("DEPRECATION") startActivityForResult(intent, 1) }
+        catch (e: Exception) { @Suppress("DEPRECATION") startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("video/*"), 1) }
+    }
+
+    @Deprecated("") override fun onActivityResult(request: Int, result: Int, data: Intent?) { if (result == RESULT_OK) data?.data?.let(::open) }
+
+    private fun open(uri: Uri) {
+        if (Work.busy) return toast("Your last video is still being saved.")
+        val turn = ++Desk.turn
+        message.text = "Opening…"; message.setTextColor(GREY)
+        val app = applicationContext
+        thread(name = "open") {
+            try {
+                val film = Film(app, uri)
+                runOnUiThread { if (turn == Desk.turn) lay(film) }
+                film.findKeys()
+                runOnUiThread { if (turn == Desk.turn) refresh() }
+            } catch (e: Exception) {
+                Log.w(TAG, "open", e)
+                val reason = (e as? Trouble)?.message ?: "This video could not be opened."
+                runOnUiThread { if (turn == Desk.turn && !isDestroyed) { message.text = reason; message.setTextColor(RED); if (Desk.film != null) toast(reason) } }
+            }
+        }
+    }
+
+    private fun lay(film: Film) {
+        Desk.film = film; Desk.edit = Edit(film.micros); Desk.before.clear(); Desk.at = 0; Desk.selected = 0; Desk.mark = -1; Desk.thumbs = emptyArray()
+        Work.forget()
+        player?.release(); player = null
+        if (isDestroyed) return
+        start(); refresh()
+        timeline.post { thumbs(film) }
+    }
+
+    /** Small pictures for the strip, one by one. */
+    private fun thumbs(film: Film) {
+        val turn = Desk.turn
+        val count = timeline.slots(film.shape)
+        val high = timeline.thumbHeight
+        val all = arrayOfNulls<Bitmap>(count)
+        Desk.thumbs = all; timeline.thumbs = all
+        thread(name = "thumbs") {
+            val source = MediaMetadataRetriever()
+            try {
+                contentResolver.openFileDescriptor(film.uri, "r")!!.use { source.setDataSource(it.fileDescriptor) }
+                for (i in 0 until count) {
+                    if (turn != Desk.turn) break
+                    all[i] = source.getScaledFrameAtTime((i + .5).times(film.micros / count).toLong(), MediaMetadataRetriever.OPTION_CLOSEST_SYNC, (high * film.shape).roundToInt().coerceAtLeast(2), high)
+                    timeline.postInvalidate()
+                }
+            } catch (e: Exception) { Log.w(TAG, "thumbs", e) } finally { source.release() }
+        }
+    }
+
+    // ---------------------------------------------------------------- the preview
+
+    private fun start() {
+        val film = Desk.film ?: return
+        if (!shown || player != null) return
+        val renderers = RenderersFactory { handler, video, audio, _, _ -> arrayOf<Renderer>(
+            MediaCodecVideoRenderer(this, MediaCodecSelector.DEFAULT, 5000, true, handler, video, 50),
+            MediaCodecAudioRenderer(this, MediaCodecSelector.DEFAULT, handler, audio)) }
+        val files = ProgressiveMediaSource.Factory(DefaultDataSource.Factory(this), ExtractorsFactory { arrayOf<Extractor>(
+            Mp4Extractor(SubtitleParser.Factory.UNSUPPORTED), FragmentedMp4Extractor(SubtitleParser.Factory.UNSUPPORTED), MatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED)) })
+        player = ExoPlayer.Builder(this, renderers, files).build().apply {
+            setAudioAttributes(AudioAttributes.DEFAULT, true)
+            setVideoFrameMetadataListener { time, _, _, _ -> picture = time }
+            setVideoSurfaceView(screen.surface)
+            addListener(object : Player.Listener {
+                override fun onPlayerError(error: PlaybackException) { Log.w(TAG, "preview", error); note.text = "This phone cannot show a preview of this video." }
+            })
+            setMediaItem(MediaItem.fromUri(film.uri), Desk.at / 1000)
+            prepare()
+        }
+        screen.shape = film.shape
+    }
+
+    private val playing get() = player?.let { it.playWhenReady && it.playbackState != Player.STATE_ENDED } == true
+
+    private val tick = object : Choreographer.FrameCallback {
+        override fun doFrame(now: Long) { if (shown) { follow(); Choreographer.getInstance().postFrameCallback(this) } }
+    }
+
+    /** While it plays: jumps over what is left out, and takes the speed of each part. */
+    private fun follow() {
+        val p = player ?: return
+        val edit = Desk.edit ?: return
+        if (playing) {
+            Desk.at = (p.currentPosition * 1000).coerceAtMost(edit.parts.last().to)
+            val i = edit.at(Desk.at)
+            val part = edit.parts[i]
+            if (part.off) {
+                val next = edit.parts.drop(i).firstOrNull { !it.off }
+                if (next != null) { Desk.at = next.from; p.seekTo(next.from / 1000) } else p.pause()
+            } else if (p.playbackParameters.speed != part.speed) p.playbackParameters = PlaybackParameters(part.speed)
+            select(i)
+        } else if (p.playWhenReady) p.pause()                // the end
+        val image = if (playing) R.drawable.ic_pause else R.drawable.ic_play
+        if (playButton.tag != image) { playButton.tag = image; playButton.setImageResource(image); playButton.contentDescription = if (playing) "Pause" else "Play" }
+        place()
+    }
+
+    private fun place() {
+        timeline.at = Desk.at; timeline.selected = Desk.selected
+        val text = "${clock(Desk.at)} / ${clock(Desk.film?.micros ?: 0)}"
+        if (clockText.text != text) clockText.text = text
+    }
+
+    private fun toggle() {
+        val p = player ?: return
+        val edit = Desk.edit ?: return
+        if (Work.busy) return
+        if (playing) { p.pause(); return }
+        if (p.playbackState == Player.STATE_ENDED || edit.parts.none { !it.off && it.to > Desk.at + 100_000 }) seek(edit.kept.firstOrNull()?.from ?: return)
+        p.play()
+    }
+
+    private fun seek(time: Long) { Desk.at = time.coerceIn(0, Desk.film?.micros ?: 0); player?.seekTo(Desk.at / 1000) }
+
+    /** The user looks for a moment. */
+    private fun scrub(time: Long, done: Boolean) {
+        if (Work.busy) return
+        player?.apply { if (playWhenReady) pause(); if (isScrubbingModeEnabled == done) setScrubbingModeEnabled(!done) }
+        seek(time)
+        Desk.edit?.let { select(it.at(Desk.at)) }
+        place()
+    }
+
+    private fun step(pictures: Int) {
+        val film = Desk.film ?: return
+        player?.pause()
+        val now = moment()
+        scrub(if (pictures > 0) now + 1000 else now - (1.5e6 / film.rate).toLong(), true)
+    }
+
+    /** The exact time of the picture on the screen. */
+    private fun moment() = picture.takeIf { it >= 0 && abs(it - Desk.at) < 400_000 } ?: Desk.at
+
+    // ---------------------------------------------------------------- the edits
+
+    private fun select(i: Int) { if (Desk.selected != i) { Desk.selected = i; refresh() } }
+
+    private fun change(new: Edit) {
+        val old = Desk.edit ?: return
+        if (new == old || Work.busy) return
+        Desk.before.addLast(old); if (Desk.before.size > 100) Desk.before.removeFirst()
+        Desk.edit = new
+        Desk.selected = Desk.selected.coerceIn(0, new.parts.size - 1)
+        Work.forget(); refresh()
+    }
+
+    private fun split() {
+        val film = Desk.film ?: return
+        val edit = Desk.edit ?: return
+        player?.pause()
+        val time = moment()
+        val new = edit.split(time, (.9e6 / film.rate).toLong().coerceAtMost(40_000)) ?: return toast("Slide the strip to where you want to cut first.")
+        val i = new.parts.indexOfFirst { it.from == time }
+        // After a second cut the piece between the two is the one meant.
+        Desk.selected = if (new.parts[i - 1].from == Desk.mark) i - 1 else i
+        Desk.mark = time; Desk.at = time
+        change(new)
+    }
+
+    private fun remove() {
+        val edit = Desk.edit ?: return
+        val part = edit.parts[Desk.selected]
+        if (!part.off && edit.parts.count { !it.off } == 1) return toast(if (edit.parts.size == 1) "Cut first, then remove a part." else "This is the last part that is left.")
+        player?.pause()
+        change(edit.change(Desk.selected) { it.copy(off = !it.off) }); Desk.mark = -1
+    }
+
+    private fun speed(value: Float) { Desk.edit?.let { change(it.change(Desk.selected) { p -> p.copy(speed = value, off = false) }) } }
+    private fun mute() { Desk.edit?.let { change(it.copy(mute = !it.mute)) } }
+
+    private fun undo() {
+        if (Work.busy) return
+        Desk.edit = Desk.before.removeLastOrNull() ?: return
+        Desk.selected = Desk.edit!!.at(Desk.at); Desk.mark = -1
+        Work.forget(); refresh()
+    }
+
+    private fun save(then: Then) {
+        val film = Desk.film ?: return
+        val edit = Desk.edit ?: return
+        player?.pause()
+        Work.start(this, film, edit, then)
+    }
+
+    // ---------------------------------------------------------------- what the screen says
+
+    private fun refresh() {
+        val film = Desk.film
+        val edit = Desk.edit
+        welcome.visibility = if (film == null) View.VISIBLE else View.GONE
+        editor.visibility = if (film == null) View.GONE else View.VISIBLE
+        if (film == null || edit == null) return
+        timeline.film = film; if (!timeline.pulling) timeline.edit = edit; timeline.thumbs = Desk.thumbs
+        place()
+        player?.volume = if (edit.mute) 0f else 1f
+        val part = edit.parts[Desk.selected]
+        chips.forEachIndexed { i, chip ->
+            val on = part.speed == SPEEDS[i] && !part.off
+            chip.background = pill(if (on) ACCENT else PANEL, 10); chip.setTextColor(if (on) INK else WHITE); chip.isSelected = on
+        }
+        look(removeTool, if (part.off) R.drawable.ic_back else R.drawable.ic_bin, if (part.off) "Put back" else "Remove")
+        muteTool.visibility = if (film.sound == null) View.GONE else View.VISIBLE
+        look(muteTool, if (edit.mute) R.drawable.ic_mute else R.drawable.ic_sound, if (edit.mute) "No sound" else "Sound")
+        undoButton.alpha = if (Desk.before.isEmpty()) .3f else 1f
+
+        val state = Work.state
+        val busy = state is State.Working
+        actions.visibility = if (busy) View.GONE else View.VISIBLE
+        working.visibility = if (busy) View.VISIBLE else View.GONE
+        timeline.isEnabled = !busy
+        tools.forEach { it.isEnabled = !busy; if (it !== undoButton) it.alpha = if (busy) .4f else 1f }
+        if (busy) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val quick = film.keys.isNotEmpty() && film.copies(edit.kept)
+        // While the video chip encodes, the preview lets go of it.
+        player?.apply { if (busy && !quick) { if (playbackState != Player.STATE_IDLE) stop() } else if (playbackState == Player.STATE_IDLE && playerError == null) prepare() }
+        saveButton.text = if (quick) "Save ⚡" else "Save"
+        note.setTextColor(GREY)
+        when (state) {
+            is State.Working -> { bar.progress = (state.share * 1000).toInt(); percent.text = "Saving ${(state.share * 100).toInt()}%" }
+            is State.Failed -> { note.text = state.reason; note.setTextColor(RED) }
+            is State.Done -> {
+                note.text = "Saved in your gallery in ${String.format(Locale.ROOT, "%.1f", state.millis / 1000.0)} s" + if (state.silent) ", without its sound" else ""
+                note.setTextColor(ACCENT)
+                val then = state.then
+                if (then != Then.Nothing && shown) {
+                    state.then = Then.Nothing
+                    if (then == Then.Story) story(state.uri)?.let(::toast) else share(state.uri)
+                }
+            }
+            State.Idle -> note.text = if (Desk.before.isEmpty() && edit.parts.size == 1) "Slide on the picture to find the exact spot"
+                else "New length ${clock(edit.length.toLong())}" + if (quick) "  ·  ⚡ saves at once" else ""
+        }
+    }
+
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+
+    // ---------------------------------------------------------------- how it is built
+
+    private fun pill(color: Int, round: Int) = RippleDrawable(ColorStateList.valueOf(0x40FFFFFF), GradientDrawable().apply { setColor(color); cornerRadius = round * dp }, null)
+
+    private fun look(view: TextView, icon: Int, text: String) {
+        if (view.text == text && view.tag == icon) return
+        view.tag = icon; view.text = text
+        view.setCompoundDrawables(null, getDrawable(icon)!!.mutate().apply { setBounds(0, 0, dp(22), dp(22)); setTint(WHITE) }, null, null)
+    }
+
+    private fun label(text: String, size: Float, color: Int = WHITE, font: Typeface = Typeface.DEFAULT) = TextView(this).apply { this.text = text; textSize = size; setTextColor(color); typeface = font; gravity = Gravity.CENTER }
+
+    private fun tool(icon: Int, text: String, what: () -> Unit) = label("", 12.5f).apply {
+        look(this, icon, text); compoundDrawablePadding = dp(4); setPadding(0, dp(9), 0, dp(7)); background = pill(PANEL, 12); maxLines = 1
+        setOnClickListener { what() }; tools += this
+    }
+
+    private fun button(icon: Int, text: String, what: () -> Unit) = ImageView(this).apply {
+        setImageResource(icon); contentDescription = text; scaleType = ImageView.ScaleType.CENTER; background = pill(0, 24); setOnClickListener { what() }; tools += this
+    }
+
+    private fun row(vararg views: Pair<View, Float>, high: Int, gap: Int = 8) = LinearLayout(this).apply {
+        views.forEachIndexed { i, (view, weight) -> addView(view, LinearLayout.LayoutParams(if (weight > 0) 0 else dp(high), dp(high), weight).apply { if (i > 0) leftMargin = dp(gap) }) }
+    }
+
+    private fun build(): View {
+        window.statusBarColor = 0; window.navigationBarColor = 0
+        @Suppress("DEPRECATION") window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        welcome = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(28), 0, dp(28), 0)
+            addView(ImageView(context).apply { setImageResource(R.drawable.ic_mark) }, LinearLayout.LayoutParams(dp(170), dp(130)))
+            addView(label("Video Editor Light", 26f, font = BOLD))
+            addView(label("Cut, speed up, slow down, save.", 15f, GREY).apply { setPadding(0, dp(8), 0, dp(30)) })
+            addView(label("Choose a video", 17f, INK, BOLD).apply { background = pill(ACCENT, 16); setOnClickListener { choose() } }, LinearLayout.LayoutParams(-1, dp(56)))
+            message = label("", 14f, GREY).apply { setPadding(0, dp(18), 0, 0); minLines = 2 }
+            addView(message)
+        }
+
+        screen = Screen(this)
+        timeline = Timeline(this).apply {
+            onScrub = ::scrub
+            onPull = { edit, time, done ->
+                val old = Desk.edit!!
+                player?.apply { if (playWhenReady) pause(); if (isScrubbingModeEnabled == done) setScrubbingModeEnabled(!done) }
+                seek(time); this@MainActivity.place(); Desk.mark = -1
+                if (done) { Desk.selected = edit.at(time); if (edit == old) refresh() else change(edit) }
+                else note.text = "${clock(time)}  ·  new length ${clock(edit.length.toLong())}"
+            }
+        }
+        clockText = label("", 14f, font = Typeface.MONOSPACE)
+        note = label("", 13f, GREY).apply { maxLines = 2 }
+        playButton = button(R.drawable.ic_play, "Play") { toggle() }.apply { background = pill(PANEL, 24) }
+        undoButton = button(R.drawable.ic_back, "Undo") { undo() }
+        removeTool = tool(R.drawable.ic_bin, "Remove") { remove() }
+        muteTool = tool(R.drawable.ic_sound, "Sound") { mute() }
+        saveButton = label("Save", 15f, INK, BOLD).apply { background = pill(ACCENT, 14); setOnClickListener { save(Then.Nothing) } }
+        val story = label("Instagram Story", 15f, WHITE, BOLD).apply {
+            background = RippleDrawable(ColorStateList.valueOf(0x40FFFFFF), GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(0xFF7638FA.toInt(), 0xFFD300C5.toInt(), 0xFFFF5A36.toInt())).apply { cornerRadius = 14 * dp }, null)
+            setOnClickListener { save(Then.Story) }
+        }
+        val share = button(R.drawable.ic_share, "Share") { save(Then.Share) }.apply { background = pill(PANEL, 14) }
+        actions = row(saveButton to 1f, story to 1.5f, share to 0f, high = 52)
+        bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000; progressTintList = ColorStateList.valueOf(ACCENT) }
+        percent = label("Saving", 15f, font = BOLD)
+        working = FrameLayout(this).apply {
+            addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; addView(percent); addView(bar, LinearLayout.LayoutParams(-1, dp(14))) }, FrameLayout.LayoutParams(-1, -1).apply { rightMargin = dp(100) })
+            addView(label("Cancel", 15f, font = BOLD).apply { background = pill(PANEL, 14); setOnClickListener { Work.stop = true } }, FrameLayout.LayoutParams(dp(88), -1, Gravity.END))
+        }
+        SPEEDS.forEach { s -> chips += label(times(s), 14f, font = BOLD).apply { contentDescription = "Speed ${times(s)}"; setOnClickListener { speed(s) }; tools += this } }
+
+        editor = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val inside = dp(14)
+            fun put(view: View, high: Int, top: Int = 0) = addView(view, LinearLayout.LayoutParams(-1, high).apply { leftMargin = inside; rightMargin = inside; topMargin = dp(top) })
+            put(FrameLayout(context).apply {
+                addView(label("New video", 15f, font = BOLD).apply { setPadding(dp(14), 0, dp(14), 0); background = pill(PANEL, 20); setOnClickListener { choose() }; tools += this }, FrameLayout.LayoutParams(-2, dp(40), Gravity.CENTER_VERTICAL))
+                addView(undoButton, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END or Gravity.CENTER_VERTICAL))
+            }, dp(52))
+            addView(screen, LinearLayout.LayoutParams(-1, 0, 1f))
+            put(FrameLayout(context).apply {
+                addView(clockText, FrameLayout.LayoutParams(-2, -1, Gravity.START))
+                addView(row(button(R.drawable.ic_prev, "One picture back") { step(-1) } to 0f, playButton to 0f, button(R.drawable.ic_next, "One picture on") { step(1) } to 0f, high = 44, gap = 4), FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
+            }, dp(52))
+            addView(timeline, LinearLayout.LayoutParams(-1, -2))
+            put(note, dp(36))
+            put(row(*chips.map { it to 1f }.toTypedArray(), high = 40, gap = 5), -2, 2)
+            put(row(tool(R.drawable.ic_cut, "Cut here") { split() } to 1f, removeTool to 1f, muteTool to 1f, high = 62), -2, 8)
+            put(FrameLayout(context).apply { addView(actions); addView(working, FrameLayout.LayoutParams(-1, -1)) }, dp(52), 10)
+            addView(View(context), LinearLayout.LayoutParams(-1, dp(10)))
+        }
+        return FrameLayout(this).apply {
+            setBackgroundColor(INK)
+            addView(welcome); addView(editor)
+            setOnApplyWindowInsetsListener { view, insets ->
+                if (Build.VERSION.SDK_INT >= 30) insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()).let { view.setPadding(it.left, it.top, it.right, it.bottom) }
+                else @Suppress("DEPRECATION") view.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+                insets
+            }
+        }
+    }
+
+    /** The picture. A tap plays or stops; sliding over it goes picture by picture, far finer than on the strip. */
+    inner class Screen(context: Context) : ViewGroup(context) {
+        val surface = SurfaceView(context)
+        var shape = 1f; set(value) { field = value; requestLayout() }
+        private var downAt = 0f
+        private var from = -1L
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+
+        init { addView(surface); contentDescription = "Picture" }
+
+        override fun onMeasure(w: Int, h: Int) { setMeasuredDimension(MeasureSpec.getSize(w), MeasureSpec.getSize(h)); surface.measure(w, h) }
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            val w = minOf((r - l).toFloat(), (b - t) * shape); val h = w / shape
+            val x = ((r - l - w) / 2).roundToInt(); val y = ((b - t - h) / 2).roundToInt()
+            surface.layout(x, y, x + w.roundToInt(), y + h.roundToInt())
+        }
+
+        @Suppress("ClickableViewAccessibility")
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            val film = Desk.film ?: return false
+            fun time() = (from + (e.x - downAt) / width * minOf(4_000_000L, film.micros / 2)).toLong()
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downAt = e.x; from = -1 }
+                MotionEvent.ACTION_MOVE -> {
+                    if (from < 0 && abs(e.x - downAt) > slop) { from = Desk.at; downAt = e.x }
+                    if (from >= 0) scrub(time(), false)
+                }
+                MotionEvent.ACTION_UP -> if (from >= 0) scrub(time(), true) else toggle()
+                MotionEvent.ACTION_CANCEL -> if (from >= 0) scrub(time(), true)
+            }
+            return true
+        }
+    }
+}
