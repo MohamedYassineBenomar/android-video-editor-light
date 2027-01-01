@@ -35,6 +35,11 @@ def tap(pattern, wait=40):
     if hit: x1, y1, x2, y2 = hit[1]; shell(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}"); time.sleep(.4)
     else: check("tap " + pattern, False, [t for t, _ in nodes() if t][:25])
     return hit
+def where(pattern):
+    """The place of something that has to be there. Without it nothing after it can be judged."""
+    hit = find(pattern)
+    if hit: return hit[1]
+    shot("lost"); print(shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp|Window #'")[:3000]); sys.exit(f"FAIL  {pattern} is not on the screen: {[t for t, _ in nodes() if t][:25]}")
 def install(apk):
     for _ in range(6):
         r = subprocess.run(["adb", "install", "-r", "-t", str(apk)], capture_output=True, text=True)
@@ -124,7 +129,7 @@ n = len(results()); tap("^Save"); said = wait_done(n + 1); note(r"^Saved in your
 check("saved at once", said and said[1] == "copied" and said[3] == "0-3000000@1.0,5000000-12000000@1.0", said)
 
 # the preview jumps over the hole
-go(2.4 / 12); a = now(); x1, y1, x2, y2 = find("^Picture$")[1]; middle = f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}"; began = time.time(); shell(middle); time.sleep(1.5); shell(middle); took = time.time() - began; b = now()
+go(2.4 / 12); a = now(); x1, y1, x2, y2 = where("^Picture$"); middle = f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}"; began = time.time(); shell(middle); time.sleep(1.5); shell(middle); took = time.time() - began; b = now()
 check("the preview leaves it out", 4.95 < b < a + 2 + took + .5 and a < 2.6, f"{a} -> {b} in {took:.1f} s"); shot("8-preview")
 
 # speed: the end three times as fast, the start ten times as slow, then straight into the story
@@ -141,7 +146,7 @@ tap("^Share$"); time.sleep(3); shot("12-share"); check("share sheet", "ResolverA
 for _ in range(5): tap("^Undo$")
 note("Slide on the picture", "undo")
 go(6 / 12); a = now(); tap("^One picture on$"); tap("^One picture on$"); b = now(); tap("^One picture back$"); c = now(); check("picture by picture", .05 < b - a < .08 and .02 < b - c < .05, f"{a} {b} {c}")
-x1, y1, x2, y2 = find("^Picture$")[1]; shell(f"input swipe {(x1 + x2) // 2} {(y1 + y2) // 2} {(x1 + x2) // 2 + (x2 - x1) // 4} {(y1 + y2) // 2} 700"); time.sleep(1); d = now(); check("slide on the picture", .6 < d - c < 1.1, f"{c} -> {d}"); shot("13-exact")
+x1, y1, x2, y2 = where("^Picture$"); shell(f"input swipe {(x1 + x2) // 2} {(y1 + y2) // 2} {(x1 + x2) // 2 + (x2 - x1) // 4} {(y1 + y2) // 2} 700"); time.sleep(1); d = now(); check("slide on the picture", .6 < d - c < 1.1, f"{c} -> {d}"); shot("13-exact")
 tap("^Cut here$"); go(2 / 12); tap("^Remove$"); tap("^Sound$"); note("^No sound$", "no sound")
 n = len(results()); tap("^Save"); said = wait_done(n + 1); judge("exact", film, said); check("encoded", said and said[1] == "encoded", said)
 
@@ -152,7 +157,7 @@ n = len(results()); tap("^Save"); said = wait_done(n + 1); judge("pulled", film,
 # crop: a shape, moved upwards, then a corner pulled
 def frame(f):
     """Where a piece lies on the screen while it is being chosen."""
-    x1, y1, x2, y2 = find("^Picture$")[1]; e = 22 * DP; s = 720 / 1280; w = min(x2 - x1 - 2 * e, (y2 - y1 - 2 * e) * s); h = w / s; x, y = (x1 + x2 - w) / 2, (y1 + y2 - h) / 2
+    x1, y1, x2, y2 = where("^Picture$"); e = 22 * DP; s = 720 / 1280; w = min(x2 - x1 - 2 * e, (y2 - y1 - 2 * e) * s); h = w / s; x, y = (x1 + x2 - w) / 2, (y1 + y2 - h) / 2
     return x + f[0] * w, y + f[1] * h, x + f[2] * w, y + f[3] * h
 def drag(x, y, dx, dy): shell(f"input swipe {round(x)} {round(y)} {round(x + dx)} {round(y + dy)} 800"); time.sleep(.6)
 share("beach.mp4"); go(1 / 12); tap("^Crop$"); time.sleep(1); shot("20-crop"); tap("^1:1$"); note("720×720", "says the size"); x1, y1, x2, y2 = frame((0, 0, 1, 1)); drag((x1 + x2) / 2, (y1 + y2) / 2, 0, -(y2 - y1) * .1); shot("21-square"); tap("^Done$"); time.sleep(1); shot("22-cropped")
@@ -164,14 +169,18 @@ tap("^Cropped$"); tap("^16:9$"); tap("^Cancel$"); check("cancel a crop", find("^
 
 # the whole screen
 def screen(): return [int(v) for v in re.findall(r"cur=(\d+)x(\d+)", shell("dumpsys window displays"))[0]]
-W, H = screen(); tap("^Full screen$"); time.sleep(2); x1, y1, x2, y2 = find("^Picture$")[1]; shot("24-full"); check("full screen", x2 - x1 == W and y2 - y1 > .9 * H and not find("^Cut here$", 0), f"{x2 - x1}x{y2 - y1} of {W}x{H}")
+W, H = screen(); tap("^Full screen$"); time.sleep(2); shot("24-first-time")
+# The first time on a phone Android lays its own hint "Viewing full screen" over any app that does this. From here on it counts as read.
+print("      over the app:", re.findall(r"Window\{\S+ \S+ ([^}]*mmersive[^}]*)\}", shell("dumpsys window windows"))[:1]); shell("settings put secure immersive_mode_confirmations confirmed"); time.sleep(1); shell("input keyevent KEYCODE_BACK"); time.sleep(1)
+if not find("^Full screen$", 5): shell("input keyevent KEYCODE_BACK")
+tap("^Full screen$"); time.sleep(2); x1, y1, x2, y2 = where("^Picture$"); shot("24-full"); check("full screen", x2 - x1 == W and y2 - y1 > .9 * H and not find("^Cut here$", 0), f"{x2 - x1}x{y2 - y1} of {W}x{H}")
 a = now(); shell(f"input tap {W // 2} {H // 3}"); time.sleep(1.5); shot("25-full-playing"); shell(f"input tap {W // 2} {H // 3}"); b = now(); check("it plays there", b > a + .7, f"{a} -> {b}")
 shell("input keyevent KEYCODE_BACK"); check("back to editing", bool(find("^Cut here$", 10)))
 
 # a long film: cancel, and leave the app while it saves
-put(long, "party.mp4"); share("party.mp4"); tap("^0.5×$"); tap("^Undo$"); tap("^Full screen$"); time.sleep(3); x1, y1, x2, y2 = find("^Picture$")[1]; shot("26-full-wide"); check("a wide film lies down", x2 - x1 > 1.5 * (y2 - y1) and x2 - x1 > .85 * max(screen()), f"{x2 - x1}x{y2 - y1} of {screen()}"); tap("^Back to editing$"); time.sleep(2); check("and up again", bool(find("^Cut here$", 10)) and screen() == [W, H], screen())
+put(long, "party.mp4"); share("party.mp4"); tap("^0.5×$"); tap("^Undo$"); tap("^Full screen$"); time.sleep(3); x1, y1, x2, y2 = where("^Picture$"); shot("26-full-wide"); check("a wide film lies down", x2 - x1 > 1.5 * (y2 - y1) and x2 - x1 > .85 * max(screen()), f"{x2 - x1}x{y2 - y1} of {screen()}"); tap("^Back to editing$"); time.sleep(2); check("and up again", bool(find("^Cut here$", 10)) and screen() == [W, H], screen())
 tap("^3×$"); before = len(made()); n = len(results())
-x1, y1, x2, y2 = find("^Share$")[1]; tap("^Save"); time.sleep(1); shot("15-long"); shell(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}")   # Cancel lies there while it saves; the moving bar keeps the list of what is on the screen from being read
+x1, y1, x2, y2 = where("^Share$"); tap("^Save"); time.sleep(1); shot("15-long"); shell(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}")   # Cancel lies there while it saves; the moving bar keeps the list of what is on the screen from being read
 check("cancel", bool(find("^Save( ⚡)?$", 30)) and len(results()) == n and len(made()) <= before and "pending" not in shell(f"ls -a '{ALBUM}'"), shell(f"ls -a '{ALBUM}'").split())
 tap("^Save( ⚡)?$"); time.sleep(1); shell("input keyevent KEYCODE_HOME"); said = wait_done(n + 1); judge("left", long, said)
 shell(f"am start -W -n {APP}/.MainActivity"); note(r"^Saved in your gallery in", "still there")
