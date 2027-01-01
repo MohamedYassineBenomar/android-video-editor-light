@@ -40,7 +40,7 @@ def parts_of(what, seconds):
         time, speed = p.split("@"); a, b = time.split("-"); out.append((int(a) / 1e6, seconds if b == "end" else int(b) / 1e6, float(speed)))
     return out
 
-def judge(made, rate, what, seconds, turn, sounds, size=None, heard=(0, 1e9)):
+def judge(made, rate, what, seconds, turn, sounds, size=None, heard=(0, 1e9), count=10 ** 9):
     """A list of what is wrong, and a line of numbers."""
     wrong = []; parts = parts_of(what, seconds); i = films.about(made); seen, sound = films.read(made)
     length = sum((b - a) / s for a, b, s in parts); mute = what.endswith(" mute") or not sounds
@@ -60,8 +60,8 @@ def judge(made, rate, what, seconds, turn, sounds, size=None, heard=(0, 1e9)):
     wanted = {n for a, b, s in parts for n in range(int(np.ceil(a * rate - .05)), int(np.ceil(b * rate - .05))) if s * rate <= 62 and s <= 1}
     extra = [n for t, n in seen if not any(a * rate - .05 <= n < b * rate - .05 for a, b, s in parts)]
     if extra: wrong.append(f"removed pictures are still there: {extra[:6]}")
-    missing = wanted - {n for _, n in seen}
-    if missing == {max(wanted)} and parts[-1][1] >= seconds - .001: missing = set()   # Android 10 may leave out the very last one
+    missing = {n for n in wanted if n < count} - {n for _, n in seen}
+    if missing == {count - 1}: missing = set()               # Android 10 may leave out the very last one of a shuffled film
     if missing: wrong.append(f"{len(missing)} pictures are missing: {sorted(missing)[:6]}")
     gaps = np.diff([t for t, _ in seen]); slowest = min(s for *_, s in parts)
     if len(gaps) and gaps.max() > 1.6 / rate / min(1, slowest) + .002: wrong.append(f"the picture stands still for {gaps.max():.3f} s")
@@ -84,12 +84,12 @@ if __name__ == "__main__":
     folder = Path(sys.argv[2])
     if sys.argv[1] == "make":
         films.make(folder); (folder / "cases.txt").write_text("".join(f"{n}|{f}|{w}\n" for n, f, w, _ in cases)); sys.exit()
-    log = (Path(sys.argv[3]) / "log.txt").read_text(); bad = 0
+    log = (Path(sys.argv[3]) / "log.txt").read_text(); bad = 0; android = int(sys.argv[4])
     for name, film, what, how in cases:
         made = Path(sys.argv[3]) / f"{name}.mp4"; i = films.about(folder / film); said = re.search(rf" {name} (copied|encoded) (\w+) (\d+) ms label=(\w+)", log)
         if not said: print(f"FAIL  {name}: the phone made nothing: " + " / ".join(l for l in log.splitlines() if f" {name} " in l)); bad += 1; continue
         seconds = float(re.search(rf" {name} .*micros=(\d+)", log)[1]) / 1e6
-        try: wrong, text = judge(made, RATE[Path(film).stem], what, seconds, i["turn"], i["sound"], i["size"], (1, 7) if film == "late.mp4" else (0, i["seconds"]))
+        try: wrong, text = judge(made, RATE[Path(film).stem], what, seconds, i["turn"], i["sound"], i["size"], ((1, 7) if android > 29 else (0, 0)) if film == "late.mp4" else (0, i["seconds"]), round(i["video"] * RATE[Path(film).stem]))   # Android 10 itself does not know that the sound of a film can begin later
         except Exception as e: wrong, text = [repr(e)], ""
         if said[1] != how: wrong.append(f"{said[1]} instead of {how}")
         if (said[4] == "true") != (said[1] == "copied"): wrong.append("the lightning on the button is wrong")

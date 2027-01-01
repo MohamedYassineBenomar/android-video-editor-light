@@ -79,7 +79,7 @@ def judge(name, source, said, rate=30):
     """The newest film in the gallery against what the app said it was asked to make."""
     if not said: return check(name, False, "nothing was saved: " + adb("logcat", "-d", "-s", "Light")[-1500:])
     files = made(); adb("pull", f"{ALBUM}/{files[0]}", str(OUT / f"{name}.mp4")); i = films.about(source)
-    wrong, text = cases.judge(OUT / f"{name}.mp4", rate, said[3], i["seconds"], i["turn"], i["sound"], i["size"], (0, i["seconds"]))
+    wrong, text = cases.judge(OUT / f"{name}.mp4", rate, said[3], i["seconds"], i["turn"], i["sound"], i["size"], (0, i["seconds"]), round(i["video"] * rate))
     check(name, not wrong, f"{files[0]}, {said[1]} in {said[0]} ms, {said[3]}; {text} {wrong or ''}")
 
 # ---------------------------------------------------------------- the engine, with every kind of film
@@ -94,7 +94,7 @@ try: said = adb("shell", "am instrument -w app.videoeditorlight.test/androidx.te
 except subprocess.TimeoutExpired: said = "it did not come to an end"
 (engine / "log.txt").write_text(adb("logcat", "-d", "-s", "Case", "Light", "AndroidRuntime", "MPEG4Writer")); check("engine ran", "OK (1 test)" in said, said.strip()[-1500:])
 adb("pull", f"/sdcard/Android/data/{APP}/files/.", str(engine))
-r = subprocess.run([sys.executable, "tools/cases.py", "judge", str(FILMS), str(engine)], capture_output=True, text=True); print(r.stdout + r.stderr[-3000:], flush=True)
+r = subprocess.run([sys.executable, "tools/cases.py", "judge", str(FILMS), str(engine), str(API)], capture_output=True, text=True); print(r.stdout + r.stderr[-3000:], flush=True)
 if r.returncode: failed.append("engine")
 adb("uninstall", "app.videoeditorlight.test"); adb("uninstall", APP); shell("rm -f /data/local/tmp/*.mp4 /data/local/tmp/*.webm")
 adb("unroot"); time.sleep(3); adb("wait-for-device")          # root may not hand films to an app
@@ -151,8 +151,9 @@ n = len(results()); tap("^Save"); said = wait_done(n + 1); judge("pulled", film,
 
 # a long film: cancel, and leave the app while it saves
 put(long, "party.mp4"); share("party.mp4"); tap("^0.5×$"); tap("^Undo$"); tap("^3×$"); before = len(made()); n = len(results())
-tap("^Save"); time.sleep(1); shot("15-long"); tap("^Cancel$", 20); check("cancel", bool(find("^Save", 30)) and len(made()) <= before and "pending" not in shell(f"ls -a '{ALBUM}'"), shell(f"ls -a '{ALBUM}'").split())
-tap("^Save"); time.sleep(1); shell("input keyevent KEYCODE_HOME"); said = wait_done(n + 1); judge("left", long, said)
+x1, y1, x2, y2 = find("^Share$")[1]; tap("^Save"); time.sleep(1); shot("15-long"); shell(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}")   # Cancel lies there while it saves; the moving bar keeps the list of what is on the screen from being read
+check("cancel", bool(find("^Save( ⚡)?$", 30)) and len(results()) == n and len(made()) <= before and "pending" not in shell(f"ls -a '{ALBUM}'"), shell(f"ls -a '{ALBUM}'").split())
+tap("^Save( ⚡)?$"); time.sleep(1); shell("input keyevent KEYCODE_HOME"); said = wait_done(n + 1); judge("left", long, said)
 shell(f"am start -W -n {APP}/.MainActivity"); note(r"^Saved in your gallery in", "still there")
 adb("uninstall", "com.instagram.android"); tap("^Instagram Story$"); time.sleep(3); shot("16-no-instagram"); check("without Instagram", "ChooserActivity" in shell("dumpsys activity activities") or "ResolverActivity" in shell("dumpsys activity activities")); shell("input keyevent KEYCODE_BACK")
 
