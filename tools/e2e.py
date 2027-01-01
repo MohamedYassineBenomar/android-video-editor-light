@@ -170,10 +170,14 @@ tap("^Cropped$"); tap("^16:9$"); tap("^Cancel$"); check("cancel a crop", find("^
 # the whole screen
 def screen(): return [int(v) for v in re.findall(r"cur=(\d+)x(\d+)", shell("dumpsys window displays"))[0]]
 W, H = screen(); tap("^Full screen$"); time.sleep(2); shot("24-first-time")
-# The first time on a phone Android lays its own hint "Viewing full screen" over any app that does this. From here on it counts as read.
-print("      over the app:", re.findall(r"Window\{\S+ \S+ ([^}]*mmersive[^}]*)\}", shell("dumpsys window windows"))[:1]); shell("settings put secure immersive_mode_confirmations confirmed"); time.sleep(1); shell("input keyevent KEYCODE_BACK"); time.sleep(1)
-if not find("^Full screen$", 5): shell("input keyevent KEYCODE_BACK")
-tap("^Full screen$"); time.sleep(2); x1, y1, x2, y2 = where("^Picture$"); shot("24-full"); check("full screen", x2 - x1 == W and y2 - y1 > .9 * H and not find("^Cut here$", 0), f"{x2 - x1}x{y2 - y1} of {W}x{H}")
+# The first time on a phone Android lays its own hint "Viewing full screen" over any app that does this. It goes with "Got it".
+print("      over the app:", [t for t, _ in nodes() if t])
+if find("^Got it$", 3): tap("^Got it$")
+else: shell("settings put secure immersive_mode_confirmations confirmed")   # newer phones do not let a test read or tap it
+time.sleep(1.5)
+if not find("^(Back to editing|Full screen)$", 5): shell("input keyevent KEYCODE_BACK"); time.sleep(1)
+if find("^Full screen$", 2): tap("^Full screen$"); time.sleep(2)
+x1, y1, x2, y2 = where("^Picture$"); shot("24-full"); check("full screen", x2 - x1 == W and y2 - y1 > .9 * H and not find("^Cut here$", 0), f"{x2 - x1}x{y2 - y1} of {W}x{H}")
 a = now(); shell(f"input tap {W // 2} {H // 3}"); time.sleep(1.5); shot("25-full-playing"); shell(f"input tap {W // 2} {H // 3}"); b = now(); check("it plays there", b > a + .7, f"{a} -> {b}")
 shell("input keyevent KEYCODE_BACK"); check("back to editing", bool(find("^Cut here$", 10)))
 
