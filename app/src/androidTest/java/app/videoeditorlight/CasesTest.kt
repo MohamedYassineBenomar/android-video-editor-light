@@ -17,7 +17,7 @@ class CasesTest {
         for (line in File("/data/local/tmp/cases.txt").readLines().filter { it.isNotBlank() }) {
             val (name, film, what) = line.split("|")
             try {
-                val source = Film(context, Uri.fromFile(File("/data/local/tmp/$film"))).apply { findKeys() }
+                val source = Film(context, Uri.fromFile(File(context.cacheDir, film).also { if (!it.exists()) File("/data/local/tmp/$film").copyTo(it) })).apply { findKeys() }
                 val edit = Edit(what.removeSuffix(" mute").split(",").map { p ->
                     val (time, speed) = p.split("@"); val (from, to) = time.split("-")
                     Part(from.toLong(), if (to == "end") source.micros else to.toLong(), speed.toFloat())

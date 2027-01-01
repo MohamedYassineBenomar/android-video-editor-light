@@ -92,11 +92,12 @@ for f in FILMS.iterdir(): adb("push", str(f), f"/data/local/tmp/{f.name}")
 shell("chmod 644 /data/local/tmp/*.mp4 /data/local/tmp/*.webm /data/local/tmp/cases.txt")
 try: said = adb("shell", "am instrument -w app.videoeditorlight.test/androidx.test.runner.AndroidJUnitRunner")
 except subprocess.TimeoutExpired: said = "it did not come to an end"
-(engine / "log.txt").write_text(adb("logcat", "-d", "-s", "Case", "Light", "AndroidRuntime")); check("engine ran", "OK (1 test)" in said, said.strip()[-1500:])
+(engine / "log.txt").write_text(adb("logcat", "-d", "-s", "Case", "Light", "AndroidRuntime", "MPEG4Writer")); check("engine ran", "OK (1 test)" in said, said.strip()[-1500:])
 adb("pull", f"/sdcard/Android/data/{APP}/files/.", str(engine))
 r = subprocess.run([sys.executable, "tools/cases.py", "judge", str(FILMS), str(engine)], capture_output=True, text=True); print(r.stdout + r.stderr[-3000:], flush=True)
 if r.returncode: failed.append("engine")
 adb("uninstall", "app.videoeditorlight.test"); adb("uninstall", APP); shell("rm -f /data/local/tmp/*.mp4 /data/local/tmp/*.webm")
+adb("unroot"); time.sleep(3); adb("wait-for-device")          # root may not hand films to an app
 
 # ---------------------------------------------------------------- the app that people get
 install(APKS / "app-release.apk"); install(APKS / "fakegram-debug.apk")

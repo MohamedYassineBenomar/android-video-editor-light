@@ -3,7 +3,6 @@ package app.videoeditorlight
 import android.content.Context
 import android.media.MediaExtractor
 import android.media.MediaFormat
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import kotlin.math.abs
@@ -51,15 +50,12 @@ class Film(private val context: Context, val uri: Uri) {
         width = format.getInteger(MediaFormat.KEY_WIDTH)
         height = format.getInteger(MediaFormat.KEY_HEIGHT)
         sound = open("audio/")?.let { (source, format) -> source.release(); format }
-        val about = MediaMetadataRetriever()
-        try {
-            context.contentResolver.openFileDescriptor(uri, "r")!!.use { about.setDataSource(it.fileDescriptor) }
-            fun number(key: Int) = about.extractMetadata(key)?.toLongOrNull() ?: 0
-            turned = (number(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION).toInt() % 360 + 360) % 360
-            micros = number(MediaMetadataRetriever.METADATA_KEY_DURATION) * 1000
-            bitrate = number(MediaMetadataRetriever.METADATA_KEY_BITRATE).toInt()
-        } finally { about.release() }
+        fun number(format: MediaFormat?, key: String) = if (format?.containsKey(key) == true) (format.getNumber(key) ?: 0).toLong() else 0L
+        turned = (number(video, MediaFormat.KEY_ROTATION).toInt() % 360 + 360) % 360
+        micros = maxOf(number(video, MediaFormat.KEY_DURATION), number(sound, MediaFormat.KEY_DURATION))
         if (micros <= 0) throw Trouble("This video has no length. It may be damaged.")
+        val size = runCatching { context.contentResolver.openFileDescriptor(uri, "r")!!.use { it.statSize } }.getOrDefault(0)
+        bitrate = (size.coerceAtLeast(0) * 8e6 / micros).toInt()
         name = runCatching {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
         }.getOrNull()?.substringBeforeLast('.')?.take(80)
