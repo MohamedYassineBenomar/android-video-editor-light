@@ -17,6 +17,7 @@ class Gl(window: Surface) : AutoCloseable {
     private val program: Int
     private val place: Int
     private val matrixAt: Int
+    private val pieceAt: Int
     /** GL only remembers where these lie. Kept here, or the memory clean-up takes them away in the middle of a film and the picture freezes. */
     private val corners = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)); position(0) }
     val picture: Int
@@ -37,7 +38,7 @@ class Gl(window: Surface) : AutoCloseable {
 
         program = glCreateProgram()
         for ((kind, text) in listOf(
-            GL_VERTEX_SHADER to "attribute vec2 place; uniform mat4 film; varying vec2 at; void main() { gl_Position = vec4(place, 0., 1.); at = (film * vec4(place * .5 + .5, 0., 1.)).xy; }",
+            GL_VERTEX_SHADER to "attribute vec2 place; uniform mat4 film; uniform vec4 piece; varying vec2 at; void main() { gl_Position = vec4(place, 0., 1.); at = (film * vec4(piece.xy + (place * .5 + .5) * piece.zw, 0., 1.)).xy; }",
             GL_FRAGMENT_SHADER to "#extension GL_OES_EGL_image_external : require\nprecision highp float; varying vec2 at; uniform samplerExternalOES picture; void main() { gl_FragColor = vec4(texture2D(picture, at).rgb, 1.); }"))
             glAttachShader(program, glCreateShader(kind).also { glShaderSource(it, text); glCompileShader(it) })
         glLinkProgram(program)
@@ -45,14 +46,16 @@ class Gl(window: Surface) : AutoCloseable {
         check(linked[0] != 0) { "shader: " + glGetProgramInfoLog(program) }
         glUseProgram(program)
         matrixAt = glGetUniformLocation(program, "film")
+        pieceAt = glGetUniformLocation(program, "piece")
         place = glGetAttribLocation(program, "place")
         glEnableVertexAttribArray(place)
     }
 
-    /** Draws the current picture and hands it to the encoder. */
-    fun draw(matrix: FloatArray, w: Int, h: Int, micros: Long) {
+    /** Draws [piece] of the current picture over the whole new one and hands it to the encoder. */
+    fun draw(matrix: FloatArray, piece: Frame, w: Int, h: Int, micros: Long) {
         glViewport(0, 0, w, h)
         glUniformMatrix4fv(matrixAt, 1, false, matrix, 0)
+        glUniform4f(pieceAt, piece.l, 1 - piece.b, piece.w, piece.h)   // GL counts from the bottom
         glVertexAttribPointer(place, 2, GL_FLOAT, false, 0, corners)
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
         glGetError().let { check(it == GL_NO_ERROR) { "GL error $it" } }

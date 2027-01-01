@@ -43,6 +43,7 @@ def make(folder):
     film(folder / "late.mp4", 10, 30, (640, 360), [*PHONE, "-g", "300"], aac, late=1.0, heard=6)
     film(folder / "round.mp4", 6, 30, (640, 360), [*PHONE, "-g", "30"], ["-c:a", "aac", "-b:a", "320k"], channels=6)
     film(folder / "vp8.webm", 6, 30, (640, 360), ["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "3M", "-g", "60"], ["-c:a", "libopus"])
+    for turn in (0, 180, 270): film(folder / f"turn{turn}.mp4", 4, 30, (854, 480), [*PHONE, "-g", "30"], aac, turn=turn)
     film(folder / "fullhd.mp4", 30, 30, (1920, 1080), ["-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-g", "30", "-b:v", "17M"], aac)
 
 def about(path):
@@ -50,6 +51,12 @@ def about(path):
     v = next(s for s in d["streams"] if s["codec_type"] == "video"); a = [s for s in d["streams"] if s["codec_type"] == "audio"]
     turn = next((int(x["rotation"]) for x in v.get("side_data_list", []) if "rotation" in x), 0) % 360
     return dict(size=(v["width"], v["height"]), codec=v["codec_name"], turn=turn, seconds=float(d["format"]["duration"]), video=float(v.get("duration") or 0), sound=a[0]["codec_name"] if a else None, rate=int(d["format"]["bit_rate"]))
+
+def upright(path, numbers):
+    """These pictures of a film as a person sees them, in grey, at full size."""
+    i = about(path); w, h = i["size"] if i["turn"] % 180 == 0 else i["size"][::-1]
+    raw = run("ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0", "-vf", "select='" + "+".join(f"eq(n,{n})" for n in numbers) + "'", "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-", capture_output=True).stdout
+    return np.frombuffer(raw, np.uint8).reshape(-1, h, w).astype(int)
 
 def read(path):
     """[(time, number of the picture)], and the sound as [(time, moment of the original it comes from)]."""

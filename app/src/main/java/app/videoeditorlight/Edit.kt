@@ -2,6 +2,8 @@ package app.videoeditorlight
 
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 /** A stretch of the film, in microseconds of the original. [off] = it is left out. */
 data class Part(val from: Long, val to: Long, val speed: Float = 1f, val off: Boolean = false) {
@@ -9,8 +11,43 @@ data class Part(val from: Long, val to: Long, val speed: Float = 1f, val off: Bo
     val length get() = (to - from) / speed.toDouble()
 }
 
+/** The piece of the picture that stays: shares of its width and height, seen upright. */
+data class Frame(val l: Float, val t: Float, val r: Float, val b: Float) {
+    val w get() = r - l
+    val h get() = b - t
+    val whole get() = w > .995f && h > .995f
+
+    fun move(dx: Float, dy: Float): Frame { val x = dx.coerceIn(-l, 1 - r); val y = dy.coerceIn(-t, 1 - b); return Frame(l + x, t + y, r + x, b + y) }
+
+    /** Pulls the left (-1) or right (1) side by [dx], the top (-1) or bottom (1) by [dy]. [shape], width by height in shares, stays as it is. */
+    fun pull(sideX: Int, sideY: Int, dx: Float, dy: Float, shape: Float?): Frame {
+        if (shape == null) return Frame(
+            if (sideX < 0) (l + dx).coerceIn(0f, r - LEAST) else l, if (sideY < 0) (t + dy).coerceIn(0f, b - LEAST) else t,
+            if (sideX > 0) (r + dx).coerceIn(l + LEAST, 1f) else r, if (sideY > 0) (b + dy).coerceIn(t + LEAST, 1f) else b)
+        val x = (l + r) / 2; val y = (t + b) / 2
+        val byX = w + sideX * dx; val byY = (h + sideY * dy) * shape
+        val wish = if (sideY == 0 || sideX != 0 && abs(byX - w) > abs(byY - w)) byX else byY
+        val room = min(when (sideX) { -1 -> r; 1 -> 1 - l; else -> 2 * min(x, 1 - x) }, shape * when (sideY) { -1 -> b; 1 -> 1 - t; else -> 2 * min(y, 1 - y) })
+        val wide = max(wish, LEAST * max(1f, shape)).coerceAtMost(room); val high = wide / shape
+        val left = when (sideX) { -1 -> r - wide; 1 -> l; else -> x - wide / 2 }; val top = when (sideY) { -1 -> b - high; 1 -> t; else -> y - high / 2 }
+        return Frame(left, top, left + wide, top + high)
+    }
+
+    /** Where this piece lies in the stored picture, which is shown after a clockwise turn of [turned] degrees. */
+    fun stored(turned: Int) = when (turned) { 90 -> Frame(t, 1 - r, b, 1 - l); 180 -> Frame(1 - r, 1 - b, 1 - l, 1 - t); 270 -> Frame(1 - b, l, 1 - t, r); else -> this }
+
+    override fun toString() = String.format(Locale.ROOT, "%.4f,%.4f,%.4f,%.4f", l, t, r, b)
+
+    companion object {
+        const val LEAST = .12f
+        val WHOLE = Frame(0f, 0f, 1f, 1f)
+        /** The largest of this shape, in the middle. */
+        fun of(shape: Float): Frame { val w = min(1f, shape) / 2; val h = min(1f, 1 / shape) / 2; return Frame(.5f - w, .5f - h, .5f + w, .5f + h) }
+    }
+}
+
 /** What the user made of the film. The parts always cover the whole film, so nothing is ever lost. */
-data class Edit(val parts: List<Part>, val mute: Boolean = false) {
+data class Edit(val parts: List<Part>, val mute: Boolean = false, val crop: Frame? = null) {
     constructor(micros: Long) : this(listOf(Part(0, micros)))
 
     /** What stays. Neighbours with the same speed are one piece. */
@@ -48,7 +85,7 @@ data class Edit(val parts: List<Part>, val mute: Boolean = false) {
     fun openEnd() = parts.last().to.let { copy(parts = parts + Part(it, it, off = true)) }
     fun tidy() = copy(parts = parts.filter { it.to > it.from })
 
-    override fun toString() = kept.joinToString(",") { "${it.from}-${it.to}@${it.speed}" } + if (mute) " mute" else ""
+    override fun toString() = kept.joinToString(",") { "${it.from}-${it.to}@${it.speed}" } + (if (crop != null) " crop=$crop" else "") + if (mute) " mute" else ""
 }
 
 fun times(speed: Float) = (if (speed % 1f == 0f) speed.toInt().toString() else speed.toString()) + "×"

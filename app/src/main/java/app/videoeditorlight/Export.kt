@@ -42,8 +42,8 @@ fun export(film: Film, edit: Edit, target: FileDescriptor, stopped: () -> Boolea
         // The sound is made at the same time as the pictures.
         val sound = if (wanted) thread(name = "sound") { sound(film, parts, sink, stopped) } else null
         try {
-            val copied = copyVideo(film, parts, sink, stopped, progress)
-            if (!copied) encodeVideo(film, parts, sink, stopped, progress)
+            val copied = edit.crop == null && copyVideo(film, parts, sink, stopped, progress)
+            if (!copied) encodeVideo(film, parts, edit.crop, sink, stopped, progress)
             sink.videoDone()
             sound?.join()
             sink.finish(edit.length.roundToLong())
@@ -139,11 +139,18 @@ private fun copyVideo(film: Film, parts: List<Part>, sink: Sink, stopped: () -> 
 // ---------------------------------------------------------------- with the phone's video chip
 
 /** Shows the kept pictures to the encoder, each at its new time. */
-private fun encodeVideo(film: Film, parts: List<Part>, sink: Sink, stopped: () -> Boolean, progress: (Float) -> Unit) {
+private fun encodeVideo(film: Film, parts: List<Part>, crop: Frame?, sink: Sink, stopped: () -> Boolean, progress: (Float) -> Unit) {
     // Speeding up would give more pictures per second than anybody sees: only as many as the film has are encoded.
     val cap = max(30.0, film.rate)
     val fastest = parts.maxOf { it.speed }
-    val encoder = Encoder(film, if (fastest > 1f) cap else film.rate, fastest > 1f, sink)
+    val cut = (crop ?: Frame.WHOLE).stored(film.turned)
+    val encoder = Encoder(film, cut, if (fastest > 1f) cap else film.rate, fastest > 1f, sink)
+    // Encoders take only some sizes. The piece becomes exactly as large as the new picture, and begins at a whole pixel: nothing is stretched or blurred.
+    val piece = if (crop == null) cut else {
+        val w = (encoder.width / encoder.scale / film.width).coerceAtMost(1f); val h = (encoder.height / encoder.scale / film.height).coerceAtMost(1f)
+        val x = (((cut.l + cut.r - w) / 2 * film.width).roundToInt().toFloat() / film.width).coerceIn(0f, 1 - w); val y = (((cut.t + cut.b - h) / 2 * film.height).roundToInt().toFloat() / film.height).coerceIn(0f, 1 - h)
+        Frame(x, y, x + w, y + h)
+    }
     try {
         Gl(encoder.surface).use { gl ->
             val all = parts.sumOf { it.length }
@@ -167,7 +174,7 @@ private fun encodeVideo(film: Film, parts: List<Part>, sink: Sink, stopped: () -
                     val at = if (last < 0) 0L else (base + max(0, time - part.from) / part.speed).roundToLong()
                     if (film.rate * part.speed > cap * 1.05 && last >= 0 && (at * cap / 1e6 + .01).toLong() <= (last * cap / 1e6 + .01).toLong() || at <= last) { reader.skip(); continue }
                     reader.show(matrix)
-                    gl.draw(matrix, encoder.width, encoder.height, at)
+                    gl.draw(matrix, piece, encoder.width, encoder.height, at)
                     last = at
                     progress((at / all).toFloat().coerceIn(0f, 1f))
                 }
@@ -255,9 +262,10 @@ private class Reader(film: Film, texture: Int) : AutoCloseable {
 }
 
 /** Encodes what is drawn on [surface] into the file. */
-private class Encoder(film: Film, rate: Double, quick: Boolean, private val sink: Sink) : MediaCodec.Callback(), AutoCloseable {
+private class Encoder(film: Film, cut: Frame, rate: Double, quick: Boolean, private val sink: Sink) : MediaCodec.Callback(), AutoCloseable {
     var width = 0; private set
     var height = 0; private set
+    var scale = 1f; private set
     private val codec: MediaCodec
     val surface: Surface
     private val desk = HandlerThread("encoder").apply { start() }
@@ -267,16 +275,17 @@ private class Encoder(film: Film, rate: Double, quick: Boolean, private val sink
     init {
         val encoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder }.sortedBy { if (it.isHardwareAccelerated) 0 else 1 }
         var ready: MediaCodec? = null
-        // H.264 plays everywhere. The same size as the film; smaller only if this phone can read it but not write it.
-        search@ for (scale in floatArrayOf(1f, .75f, 2 / 3f, .5f, 1 / 3f)) for (kind in listOf(AVC, HEVC)) for (encoder in encoders) {
+        // H.264 plays everywhere. The same size as the film; smaller only if this phone can read it but not write it, larger only for a tiny piece.
+        search@ for (scale in floatArrayOf(1f, .75f, 2 / 3f, .5f, 1 / 3f, 2f, 4f)) for (kind in listOf(AVC, HEVC)) for (encoder in encoders) {
             if (encoder.supportedTypes.none { it.equals(kind, true) }) continue
             val can = encoder.getCapabilitiesForType(kind)
             val size = can.videoCapabilities ?: continue
-            val w = (film.width * scale).toInt() / size.widthAlignment * size.widthAlignment
-            val h = (film.height * scale).toInt() / size.heightAlignment * size.heightAlignment
+            val stepW = max(2, size.widthAlignment); val stepH = max(2, size.heightAlignment)
+            val w = (film.width * cut.w * scale + .01f).toInt() / stepW * stepW
+            val h = (film.height * cut.h * scale + .01f).toInt() / stepH * stepH
             if (w == 0 || h == 0 || !size.isSizeSupported(w, h)) continue
             val least = w * h * rate.coerceIn(24.0, 60.0) * if (kind == HEVC) .07 else .11
-            val own = film.bitrate * (if (quick) 1.5 else 1.1) * scale * scale * if (film.mime != AVC && kind == AVC) 1.6 else 1.0
+            val own = film.bitrate * (if (quick) 1.5 else 1.1) * scale * scale * cut.w * cut.h * if (film.mime != AVC && kind == AVC) 1.6 else 1.0
             for (attempt in 0..1) {
                 val format = MediaFormat.createVideoFormat(kind, w, h).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -299,7 +308,7 @@ private class Encoder(film: Film, rate: Double, quick: Boolean, private val sink
                 try {
                     codec.setCallback(this, Handler(desk.looper))
                     codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    ready = codec; width = w; height = h
+                    ready = codec; width = w; height = h; this.scale = scale
                     Log.i(TAG, "encoder ${encoder.name} $format")
                     break@search
                 } catch (e: Exception) { Log.w(TAG, "${encoder.name} refused $format", e); codec.release() }

@@ -67,7 +67,7 @@ def now():
     return int(m[1]) * 60 + float(m[2]) if m else -1
 def note(pattern, name): hit = find(pattern, 15); return check(name, bool(hit), hit[0] if hit else [t for t, _ in nodes() if t])
 
-def results(): return re.findall(r"done in (\d+) ms, (copied|encoded)(, silent)?: (\S+(?: mute)?)", adb("logcat", "-d", "-s", "Light"))
+def results(): return re.findall(r"done in (\d+) ms, (copied|encoded)(, silent)?: (\S+(?: crop=\S+)?(?: mute)?)", adb("logcat", "-d", "-s", "Light"))
 def wait_done(count, wait=300):
     end = time.time() + wait
     while time.time() < end:
@@ -79,7 +79,7 @@ def judge(name, source, said, rate=30):
     """The newest film in the gallery against what the app said it was asked to make."""
     if not said: return check(name, False, "nothing was saved: " + adb("logcat", "-d", "-s", "Light")[-1500:])
     files = made(); adb("pull", f"{ALBUM}/{files[0]}", str(OUT / f"{name}.mp4")); i = films.about(source)
-    wrong, text = cases.judge(OUT / f"{name}.mp4", rate, said[3], i["seconds"], i["turn"], i["sound"], i["size"], (0, i["seconds"]), round(i["video"] * rate))
+    wrong, text = cases.judge(OUT / f"{name}.mp4", rate, said[3], i["seconds"], i["turn"], i["sound"], i["size"], (0, i["seconds"]), round(i["video"] * rate), source)
     check(name, not wrong, f"{files[0]}, {said[1]} in {said[0]} ms, {said[3]}; {text} {wrong or ''}")
 
 # ---------------------------------------------------------------- the engine, with every kind of film
@@ -149,8 +149,28 @@ n = len(results()); tap("^Save"); said = wait_done(n + 1); judge("exact", film, 
 tap("^No sound$"); tap("^Undo$"); tap("^Undo$"); tap("^Undo$"); tap("^Undo$"); pull(1, .5); pull(0, .25); shot("14-pulled"); note("New length 0:03.00", "pulled ends")
 n = len(results()); tap("^Save"); said = wait_done(n + 1); judge("pulled", film, said)
 
+# crop: a shape, moved upwards, then a corner pulled
+def frame(f):
+    """Where a piece lies on the screen while it is being chosen."""
+    x1, y1, x2, y2 = find("^Picture$")[1]; e = 22 * DP; s = 720 / 1280; w = min(x2 - x1 - 2 * e, (y2 - y1 - 2 * e) * s); h = w / s; x, y = (x1 + x2 - w) / 2, (y1 + y2 - h) / 2
+    return x + f[0] * w, y + f[1] * h, x + f[2] * w, y + f[3] * h
+def drag(x, y, dx, dy): shell(f"input swipe {round(x)} {round(y)} {round(x + dx)} {round(y + dy)} 800"); time.sleep(.6)
+share("beach.mp4"); go(1 / 12); tap("^Crop$"); time.sleep(1); shot("20-crop"); tap("^1:1$"); note("720×720", "says the size"); x1, y1, x2, y2 = frame((0, 0, 1, 1)); drag((x1 + x2) / 2, (y1 + y2) / 2, 0, -(y2 - y1) * .1); shot("21-square"); tap("^Done$"); time.sleep(1); shot("22-cropped")
+check("cropped", bool(find("^Cropped$", 5)) and bool(find("^Save$", 5))); n = len(results()); tap("^Save$"); said = wait_done(n + 1); judge("square", film, said); c = cases.crop_of(said[3]) if said else None
+check("the frame moved", c and c[0] == 0 and c[2] == 1 and .09 < c[1] < .17, c)
+tap("^Cropped$"); tap("^Free$"); x1, y1, x2, y2 = frame(c or (0, 0, 1, 1)); drag(x1 + 4, y1 + 4, (x2 - x1) * .3, (y2 - y1) * .2); shot("23-corner"); tap("^Done$"); tap("^3×$"); n = len(results()); tap("^Save$"); said = wait_done(n + 1); judge("corner", film, said); d = cases.crop_of(said[3]) if said else None
+check("only the corner moved", c and d and d[2:] == c[2:] and .2 < d[0] < .35 and d[1] > c[1] + .05, f"{c} -> {d}")
+tap("^Cropped$"); tap("^16:9$"); tap("^Cancel$"); check("cancel a crop", find("^Cropped$", 5) and not find("^Done$", 0)); tap("^Undo$"); tap("^Undo$"); tap("^Undo$"); check("undo a crop", bool(find("^Crop$", 5)))
+
+# the whole screen
+def screen(): return [int(v) for v in re.findall(r"cur=(\d+)x(\d+)", shell("dumpsys window displays"))[0]]
+W, H = screen(); tap("^Full screen$"); time.sleep(2); x1, y1, x2, y2 = find("^Picture$")[1]; shot("24-full"); check("full screen", x2 - x1 == W and y2 - y1 > .9 * H and not find("^Cut here$", 0), f"{x2 - x1}x{y2 - y1} of {W}x{H}")
+a = now(); shell(f"input tap {W // 2} {H // 3}"); time.sleep(1.5); shot("25-full-playing"); shell(f"input tap {W // 2} {H // 3}"); b = now(); check("it plays there", b > a + .7, f"{a} -> {b}")
+shell("input keyevent KEYCODE_BACK"); check("back to editing", bool(find("^Cut here$", 10)))
+
 # a long film: cancel, and leave the app while it saves
-put(long, "party.mp4"); share("party.mp4"); tap("^0.5×$"); tap("^Undo$"); tap("^3×$"); before = len(made()); n = len(results())
+put(long, "party.mp4"); share("party.mp4"); tap("^0.5×$"); tap("^Undo$"); tap("^Full screen$"); time.sleep(3); x1, y1, x2, y2 = find("^Picture$")[1]; shot("26-full-wide"); check("a wide film lies down", x2 - x1 > 1.5 * (y2 - y1) and x2 - x1 > .85 * max(screen()), f"{x2 - x1}x{y2 - y1} of {screen()}"); tap("^Back to editing$"); time.sleep(2); check("and up again", bool(find("^Cut here$", 10)) and screen() == [W, H], screen())
+tap("^3×$"); before = len(made()); n = len(results())
 x1, y1, x2, y2 = find("^Share$")[1]; tap("^Save"); time.sleep(1); shot("15-long"); shell(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}")   # Cancel lies there while it saves; the moving bar keeps the list of what is on the screen from being read
 check("cancel", bool(find("^Save( ⚡)?$", 30)) and len(results()) == n and len(made()) <= before and "pending" not in shell(f"ls -a '{ALBUM}'"), shell(f"ls -a '{ALBUM}'").split())
 tap("^Save( ⚡)?$"); time.sleep(1); shell("input keyevent KEYCODE_HOME"); said = wait_done(n + 1); judge("left", long, said)

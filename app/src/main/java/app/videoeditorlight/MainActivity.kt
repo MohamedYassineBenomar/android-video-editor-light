@@ -4,7 +4,12 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -22,13 +27,17 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -53,8 +62,10 @@ import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.sign
 
 const val INK = 0xFF0F1316.toInt()
+const val BLACK = 0xFF000000.toInt()
 const val PANEL = 0xFF1C2329.toInt()
 const val WHITE = 0xFFF2F4F5.toInt()
 const val GREY = 0xFF94A1AB.toInt()
@@ -64,6 +75,10 @@ const val RED = 0xFFFF6B6B.toInt()
 val BOLD: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 private const val NONE = -1L
 private val SPEEDS = floatArrayOf(.1f, .25f, .5f, 1f, 1.5f, 2f, 3f)
+private val SHAPES = listOf("Free" to null, "9:16" to 9 / 16f, "4:5" to 4 / 5f, "1:1" to 1f, "16:9" to 16 / 9f)
+
+/** Cutting, choosing the piece of the picture that stays, or only looking. */
+private enum class Mode { Edit, Crop, Full }
 
 /** What lies on the table. Stays while the app is alive, also when the screen is closed. */
 private object Desk {
@@ -94,6 +109,21 @@ class MainActivity : Activity() {
     private lateinit var working: View
     private lateinit var bar: ProgressBar
     private lateinit var percent: TextView
+    private lateinit var root: View
+    private lateinit var cropTool: TextView
+    private lateinit var speeds: View
+    private lateinit var shapes: View
+    private lateinit var toolRow: View
+    private lateinit var cropActions: View
+    private lateinit var fullButton: View
+    private lateinit var cover: View                         // what lies over the full picture while it stands still
+    private lateinit var fullClock: TextView
+    private lateinit var fullPlay: ImageView
+    private lateinit var fullBar: SeekBar
+    private val around = ArrayList<View>()                   // everything but the picture
+    private val shapeChips = ArrayList<TextView>()
+    private var mode = Mode.Edit
+    private val back: Any? by lazy { if (Build.VERSION.SDK_INT >= 33) OnBackInvokedCallback { show(Mode.Edit) } else null }
     private val chips = ArrayList<TextView>()
     private val tools = ArrayList<View>()
     private var player: ExoPlayer? = null
@@ -171,6 +201,7 @@ class MainActivity : Activity() {
         Work.forget()
         player?.release(); player = null
         if (isDestroyed) return
+        show(Mode.Edit)
         start(); refresh()
         timeline.post { thumbs(film) }
     }
@@ -242,14 +273,17 @@ class MainActivity : Activity() {
         } else if (p.playWhenReady) p.pause()                // the end
         else if (stepped != NONE && picture != stepped) { stepped = NONE; Desk.at = picture }   // the next picture has come: say its own time
         val image = if (playing) R.drawable.ic_pause else R.drawable.ic_play
-        if (playButton.tag != image) { playButton.tag = image; playButton.setImageResource(image); playButton.contentDescription = if (playing) "Pause" else "Play" }
+        if (playButton.tag != image) { playButton.tag = image; for (b in listOf(playButton, fullPlay)) { b.setImageResource(image); b.contentDescription = if (playing) "Pause" else "Play" } }
+        val covered = if (mode == Mode.Full && !playing) View.VISIBLE else View.GONE
+        if (cover.visibility != covered) cover.visibility = covered
         place()
     }
 
     private fun place() {
         timeline.at = Desk.at; timeline.selected = Desk.selected
         val text = "${clock(Desk.at)} / ${clock(Desk.film?.micros ?: 0)}"
-        if (clockText.text != text) clockText.text = text
+        if (clockText.text != text) { clockText.text = text; fullClock.text = text }
+        if (mode == Mode.Full && !fullBar.isPressed) fullBar.progress = (Desk.at / 1000).toInt()
     }
 
     private fun toggle() {
@@ -322,6 +356,67 @@ class MainActivity : Activity() {
     private fun speed(value: Float) { Desk.edit?.let { change(it.change(Desk.selected) { p -> p.copy(speed = value, off = false) }) } }
     private fun mute() { Desk.edit?.let { change(it.copy(mute = !it.mute)) } }
 
+    private fun crop() {
+        val edit = Desk.edit ?: return
+        player?.pause()
+        screen.ratio = null
+        screen.draft = edit.crop ?: Frame.WHOLE
+        show(Mode.Crop)
+    }
+
+    private fun cropped() {
+        val draft = screen.draft ?: return
+        show(Mode.Edit)
+        Desk.edit?.let { change(it.copy(crop = draft.takeUnless { f -> f.whole })) }
+    }
+
+    private fun shape(wished: Float?) {
+        val film = Desk.film ?: return
+        screen.ratio = wished?.let { it / film.shape }
+        screen.ratio?.let { screen.draft = Frame.of(it) }
+        refresh()
+    }
+
+    // ---------------------------------------------------------------- the three ways to look at it
+
+    private fun show(new: Mode) {
+        if (new == mode) return
+        val old = mode
+        mode = new
+        if (new != Mode.Crop) screen.draft = null
+        around.forEach { it.visibility = if (new == Mode.Full) View.GONE else View.VISIBLE }
+        speeds.visibility = if (new == Mode.Crop) View.INVISIBLE else View.VISIBLE
+        shapes.visibility = if (new == Mode.Crop) View.VISIBLE else View.INVISIBLE
+        toolRow.visibility = if (new == Mode.Crop) View.INVISIBLE else View.VISIBLE
+        fullButton.visibility = if (new == Mode.Edit) View.VISIBLE else View.GONE
+        if (new == Mode.Full || old == Mode.Full) {
+            val full = new == Mode.Full
+            fullBar.max = ((Desk.film?.micros ?: 0) / 1000).toInt()
+            root.setBackgroundColor(if (full) BLACK else INK)
+            // A wide film lies down, so that it gets the whole screen.
+            requestedOrientation = if (full && screen.seenShape > 1.05f) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            bars(!full)
+        }
+        if (Build.VERSION.SDK_INT >= 33) (back as OnBackInvokedCallback).let {
+            if (old == Mode.Edit) onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, it)
+            else if (new == Mode.Edit) onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
+        }
+        refresh()
+    }
+
+    /** Android's own bars at the top and bottom. */
+    private fun bars(visible: Boolean) {
+        if (Build.VERSION.SDK_INT >= 30) window.insetsController?.apply {
+            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (visible) show(WindowInsets.Type.systemBars()) else hide(WindowInsets.Type.systemBars())
+        } else @Suppress("DEPRECATION") {
+            val always = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            window.decorView.systemUiVisibility = if (visible) always else always or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        }
+    }
+
+    @Deprecated("") override fun onBackPressed() { if (mode != Mode.Edit) show(Mode.Edit) else @Suppress("DEPRECATION") super.onBackPressed() }
+
     private fun undo() {
         if (Work.busy) return
         Desk.edit = Desk.before.removeLastOrNull() ?: return
@@ -355,16 +450,23 @@ class MainActivity : Activity() {
         look(removeTool, if (part.off) R.drawable.ic_back else R.drawable.ic_bin, if (part.off) "Put back" else "Remove")
         muteTool.visibility = if (film.sound == null) View.GONE else View.VISIBLE
         look(muteTool, if (edit.mute) R.drawable.ic_mute else R.drawable.ic_sound, if (edit.mute) "No sound" else "Sound")
+        look(cropTool, R.drawable.ic_crop, if (edit.crop == null) "Crop" else "Cropped")
+        screen.crop = edit.crop ?: Frame.WHOLE
+        shapeChips.forEachIndexed { i, chip ->
+            val on = SHAPES[i].second?.let { it / film.shape } == screen.ratio
+            chip.background = pill(if (on) ACCENT else PANEL, 10); chip.setTextColor(if (on) INK else WHITE); chip.isSelected = on
+        }
         undoButton.alpha = if (Desk.before.isEmpty()) .3f else 1f
 
         val state = Work.state
         val busy = state is State.Working
-        actions.visibility = if (busy) View.GONE else View.VISIBLE
+        actions.visibility = if (busy || mode == Mode.Crop) View.GONE else View.VISIBLE
+        cropActions.visibility = if (mode == Mode.Crop) View.VISIBLE else View.GONE
         working.visibility = if (busy) View.VISIBLE else View.GONE
         timeline.isEnabled = !busy
         tools.forEach { it.isEnabled = !busy; if (it !== undoButton) it.alpha = if (busy) .4f else 1f }
         if (busy) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val quick = film.keys.isNotEmpty() && film.copies(edit.kept)
+        val quick = edit.crop == null && film.keys.isNotEmpty() && film.copies(edit.kept)
         // While the video chip encodes, the preview lets go of it.
         player?.apply { if (busy && !quick) { if (playbackState != Player.STATE_IDLE) stop() } else if (playbackState == Player.STATE_IDLE && playerError == null) prepare() }
         saveButton.text = if (quick) "Save ⚡" else "Save"
@@ -382,8 +484,16 @@ class MainActivity : Activity() {
                 }
             }
             State.Idle -> note.text = if (Desk.before.isEmpty() && edit.parts.size == 1) "Slide on the picture to find the exact spot"
-                else "New length ${clock(edit.length.toLong())}" + if (quick) "  ·  ⚡ saves at once" else ""
+                else "New length ${clock(edit.length.toLong())}" + (edit.crop?.let { "  ·  ${size(film, it)}" } ?: "") + if (quick) "  ·  ⚡ saves at once" else ""
         }
+        if (mode == Mode.Crop && !busy) { frameNote(); note.setTextColor(GREY) }
+    }
+
+    private fun frameNote() { note.text = "Pull the frame, or tap a shape  ·  ${size(Desk.film ?: return, screen.draft ?: return)}" }
+
+    private fun size(film: Film, f: Frame): String {
+        val (w, h) = if (film.upright) film.width to film.height else film.height to film.width
+        return "${(w * f.w / 2).roundToInt() * 2}×${(h * f.h / 2).roundToInt() * 2}"
     }
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
@@ -443,6 +553,31 @@ class MainActivity : Activity() {
         undoButton = button(R.drawable.ic_back, "Undo") { undo() }
         removeTool = tool(R.drawable.ic_bin, "Remove") { remove() }
         muteTool = tool(R.drawable.ic_sound, "Sound") { mute() }
+        cropTool = tool(R.drawable.ic_crop, "Crop") { crop() }
+        fullButton = button(R.drawable.ic_full, "Full screen") { show(Mode.Full) }.apply { background = pill(0x99000000.toInt(), 22) }
+        fullClock = label("", 14f, font = Typeface.MONOSPACE)
+        fullPlay = ImageView(this).apply { setImageResource(R.drawable.ic_play); contentDescription = "Play"; scaleType = ImageView.ScaleType.CENTER; scaleX = 1.3f; scaleY = 1.3f; background = pill(0x99000000.toInt(), 36); setOnClickListener { toggle() } }
+        fullBar = SeekBar(this).apply {
+            progressTintList = ColorStateList.valueOf(ACCENT); thumbTintList = ColorStateList.valueOf(ACCENT)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, byUser: Boolean) { if (byUser) scrub(value * 1000L, false) }
+                override fun onStartTrackingTouch(bar: SeekBar) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar) = scrub(bar.progress * 1000L, true)
+            })
+        }
+        cover = FrameLayout(this).apply {
+            visibility = View.GONE
+            addView(ImageView(context).apply { setImageResource(R.drawable.ic_close); contentDescription = "Back to editing"; scaleType = ImageView.ScaleType.CENTER; background = pill(0x99000000.toInt(), 24); setOnClickListener { show(Mode.Edit) } },
+                FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.START).apply { setMargins(dp(12), dp(12), 0, 0) })
+            addView(fullPlay, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER))
+            addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), 0, dp(6), 0); background = pill(0x99000000.toInt(), 24)
+                addView(fullClock); addView(fullBar, LinearLayout.LayoutParams(0, dp(48), 1f))
+            }, FrameLayout.LayoutParams(-1, dp(48), Gravity.BOTTOM).apply { setMargins(dp(12), 0, dp(12), dp(16)) })
+        }
+        SHAPES.forEach { (name, value) -> shapeChips += label(name, 14f, font = BOLD).apply { setOnClickListener { shape(value) } } }
+        cropActions = row(label("Cancel", 15f, font = BOLD).apply { background = pill(PANEL, 14); setOnClickListener { show(Mode.Edit) } } to 1f,
+            label("Done", 15f, INK, BOLD).apply { background = pill(ACCENT, 14); setOnClickListener { cropped() } } to 1.5f, high = 52).apply { visibility = View.GONE }
         saveButton = label("Save", 15f, INK, BOLD).apply { background = pill(ACCENT, 14); setOnClickListener { save(Then.Nothing) } }
         val story = label("Instagram Story", 15f, WHITE, BOLD).apply {
             background = RippleDrawable(ColorStateList.valueOf(0x40FFFFFF), GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(0xFF7638FA.toInt(), 0xFFD300C5.toInt(), 0xFFFF5A36.toInt())).apply { cornerRadius = 14 * dp }, null)
@@ -461,24 +596,31 @@ class MainActivity : Activity() {
         editor = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val inside = dp(14)
-            fun put(view: View, high: Int, top: Int = 0) = addView(view, LinearLayout.LayoutParams(-1, high).apply { leftMargin = inside; rightMargin = inside; topMargin = dp(top) })
+            fun put(view: View, high: Int, top: Int = 0) { around += view; addView(view, LinearLayout.LayoutParams(-1, high).apply { leftMargin = inside; rightMargin = inside; topMargin = dp(top) }) }
             put(FrameLayout(context).apply {
                 addView(label("New video", 15f, font = BOLD).apply { setPadding(dp(14), 0, dp(14), 0); background = pill(PANEL, 20); setOnClickListener { choose() }; tools += this }, FrameLayout.LayoutParams(-2, dp(40), Gravity.CENTER_VERTICAL))
                 addView(undoButton, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END or Gravity.CENTER_VERTICAL))
             }, dp(52))
-            addView(screen, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(FrameLayout(context).apply {
+                addView(screen, FrameLayout.LayoutParams(-1, -1))
+                addView(fullButton, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(14), dp(8)) })
+                addView(cover, FrameLayout.LayoutParams(-1, -1))
+            }, LinearLayout.LayoutParams(-1, 0, 1f))
             put(FrameLayout(context).apply {
                 addView(clockText, FrameLayout.LayoutParams(-2, -1, Gravity.START))
                 addView(row(button(R.drawable.ic_prev, "One picture back") { step(-1) } to 0f, playButton to 0f, button(R.drawable.ic_next, "One picture on") { step(1) } to 0f, high = 44, gap = 4), FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
             }, dp(52))
-            addView(timeline, LinearLayout.LayoutParams(-1, -2))
+            around += timeline; addView(timeline, LinearLayout.LayoutParams(-1, -2))
             put(note, dp(36))
-            put(row(*chips.map { it to 1f }.toTypedArray(), high = 40, gap = 5), -2, 2)
-            put(row(tool(R.drawable.ic_cut, "Cut here") { split() } to 1f, removeTool to 1f, muteTool to 1f, high = 62), -2, 8)
-            put(FrameLayout(context).apply { addView(actions); addView(working, FrameLayout.LayoutParams(-1, -1)) }, dp(52), 10)
-            addView(View(context), LinearLayout.LayoutParams(-1, dp(10)))
+            speeds = row(*chips.map { it to 1f }.toTypedArray(), high = 40, gap = 5)
+            shapes = row(*shapeChips.map { it to 1f }.toTypedArray(), high = 40, gap = 5).apply { visibility = View.INVISIBLE }
+            put(FrameLayout(context).apply { addView(speeds); addView(shapes) }, -2, 2)
+            toolRow = row(tool(R.drawable.ic_cut, "Cut here") { split() } to 1f, removeTool to 1f, cropTool to 1f, muteTool to 1f, high = 62)
+            put(FrameLayout(context).apply { addView(toolRow) }, -2, 8)
+            put(FrameLayout(context).apply { addView(actions); addView(cropActions); addView(working, FrameLayout.LayoutParams(-1, -1)) }, dp(52), 10)
+            put(View(context), dp(10))
         }
-        return FrameLayout(this).apply {
+        root = FrameLayout(this).apply {
             setBackgroundColor(INK)
             addView(welcome); addView(editor)
             setOnApplyWindowInsetsListener { view, insets ->
@@ -487,38 +629,112 @@ class MainActivity : Activity() {
                 insets
             }
         }
+        return root
     }
 
-    /** The picture. A tap plays or stops; sliding over it goes picture by picture, far finer than on the strip. */
+    /** The picture. A tap plays or stops; sliding over it goes picture by picture, far finer than on the strip. While cropping it carries the frame. */
     inner class Screen(context: Context) : ViewGroup(context) {
         val surface = SurfaceView(context)
-        var shape = 1f; set(value) { field = value; requestLayout() }
-        private var downAt = 0f
-        private var from = -1L
+        var shape = 1f; set(value) { if (field != value) { field = value; requestLayout() } }
+        /** The piece that stays. Only this is shown. */
+        var crop = Frame.WHOLE; set(value) { if (field != value) { field = value; requestLayout() } }
+        /** While cropping: the piece as it would become, over the whole picture. */
+        var draft: Frame? = null; set(value) { val other = (field == null) != (value == null); field = value; if (other) requestLayout(); invalidate() }
+        /** Width by height of the frame, in shares of the picture, or null if it is free. */
+        var ratio: Float? = null
+        val seenShape get() = shape * crop.w / crop.h
+
+        private val place = RectF()                          // where the shown piece lies
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private var downX = 0f
+        private var downY = 0f
+        private var from = -1L
+        private var held: Frame? = null
+        private var sideX = 0
+        private var sideY = 0
 
-        init { addView(surface); contentDescription = "Picture" }
+        init { addView(surface); contentDescription = "Picture"; setWillNotDraw(false) }
 
-        override fun onMeasure(w: Int, h: Int) { setMeasuredDimension(MeasureSpec.getSize(w), MeasureSpec.getSize(h)); surface.measure(w, h) }
+        override fun onMeasure(w: Int, h: Int) = setMeasuredDimension(MeasureSpec.getSize(w), MeasureSpec.getSize(h))
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-            val w = minOf((r - l).toFloat(), (b - t) * shape); val h = w / shape
-            val x = ((r - l - w) / 2).roundToInt(); val y = ((b - t - h) / 2).roundToInt()
-            surface.layout(x, y, x + w.roundToInt(), y + h.roundToInt())
+            val seen = if (draft != null) Frame.WHOLE else crop
+            val edge = if (draft != null) dp(22) else 0      // room for the finger around the corners
+            val s = shape * seen.w / seen.h
+            val w = minOf((r - l - 2 * edge).toFloat(), (b - t - 2 * edge) * s); val h = w / s
+            val x = (r - l - w) / 2; val y = (b - t - h) / 2
+            place.set(x, y, x + w, y + h)
+            // The film is laid out so large that the piece fills its place. What sticks out is covered.
+            val wide = w / seen.w; val high = h / seen.h
+            val left = (x - seen.l * wide).roundToInt(); val top = (y - seen.t * high).roundToInt()
+            surface.measure(MeasureSpec.makeMeasureSpec(wide.roundToInt(), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(high.roundToInt(), MeasureSpec.EXACTLY))
+            surface.layout(left, top, left + wide.roundToInt(), top + high.roundToInt())
+            systemGestureExclusionRects = if (draft != null) listOf(Rect(0, 0, width, height)) else emptyList()
+            invalidate()
+        }
+
+        override fun dispatchDraw(canvas: Canvas) {
+            super.dispatchDraw(canvas)
+            val w = width.toFloat(); val h = height.toFloat()
+            fun around(box: RectF, color: Int) {
+                paint.style = Paint.Style.FILL; paint.color = color
+                canvas.drawRect(0f, 0f, w, box.top, paint); canvas.drawRect(0f, box.bottom, w, h, paint)
+                canvas.drawRect(0f, box.top, box.left, box.bottom, paint); canvas.drawRect(box.right, box.top, w, box.bottom, paint)
+            }
+            if (draft == null && !crop.whole) around(place, if (mode == Mode.Full) BLACK else INK)
+            val f = draft ?: return
+            val box = RectF(place.left + f.l * place.width(), place.top + f.t * place.height(), place.left + f.r * place.width(), place.top + f.b * place.height())
+            around(box, 0xA6000000.toInt())
+            paint.style = Paint.Style.STROKE; paint.color = 0x66FFFFFF; paint.strokeWidth = dp
+            for (i in 1..2) {
+                canvas.drawLine(box.left + box.width() * i / 3, box.top, box.left + box.width() * i / 3, box.bottom, paint)
+                canvas.drawLine(box.left, box.top + box.height() * i / 3, box.right, box.top + box.height() * i / 3, paint)
+            }
+            paint.color = WHITE; paint.strokeWidth = 1.5f * dp; canvas.drawRect(box, paint)
+            paint.strokeWidth = 4 * dp; paint.color = ACCENT
+            val arm = minOf(22 * dp, box.width() / 3, box.height() / 3)
+            for ((cx, dx) in listOf(box.left to arm, box.right to -arm)) for ((cy, dy) in listOf(box.top to arm, box.bottom to -arm)) {
+                canvas.drawLine(cx - dx.sign * 2 * dp, cy, cx + dx, cy, paint); canvas.drawLine(cx, cy - dy.sign * 2 * dp, cx, cy + dy, paint)
+            }
         }
 
         @Suppress("ClickableViewAccessibility")
         override fun onTouchEvent(e: MotionEvent): Boolean {
             val film = Desk.film ?: return false
-            fun time() = (from + (e.x - downAt) / width * minOf(4_000_000L, film.micros / 2)).toLong()
+            if (draft != null) return pull(e)
+            fun time() = (from + (e.x - downX) / width * minOf(4_000_000L, film.micros / 2)).toLong()
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { downAt = e.x; from = -1 }
+                MotionEvent.ACTION_DOWN -> { downX = e.x; from = -1 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (from < 0 && abs(e.x - downAt) > slop) { from = Desk.at; downAt = e.x }
+                    if (from < 0 && abs(e.x - downX) > slop) { from = Desk.at; downX = e.x }
                     if (from >= 0) scrub(time(), false)
                 }
                 MotionEvent.ACTION_UP -> if (from >= 0) scrub(time(), true) else toggle()
                 MotionEvent.ACTION_CANCEL -> if (from >= 0) scrub(time(), true)
             }
+            return true
+        }
+
+        /** A corner or side pulls that corner or side; inside, the whole frame moves. */
+        private fun pull(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val f = draft!!
+                    downX = e.x; downY = e.y; held = f
+                    fun side(at: Float, low: Float, high: Float): Int {
+                        val near = minOf(30 * dp, (high - low) / 3)  // inside; outside the finger may be further away
+                        return if (at < low + near && abs(at - low) <= abs(at - high)) -1 else if (at > high - near) 1 else 0
+                    }
+                    sideX = side(e.x, place.left + f.l * place.width(), place.left + f.r * place.width())
+                    sideY = side(e.y, place.top + f.t * place.height(), place.top + f.b * place.height())
+                }
+                MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> held?.let {
+                    val dx = (e.x - downX) / place.width(); val dy = (e.y - downY) / place.height()
+                    draft = if (sideX == 0 && sideY == 0) it.move(dx, dy) else it.pull(sideX, sideY, dx, dy, ratio)
+                    frameNote()
+                }
+            }
+            if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) held = null
             return true
         }
     }
