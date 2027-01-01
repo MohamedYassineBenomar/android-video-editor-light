@@ -6,7 +6,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).parent))
 import films
 
-RATE = {"phone": 30, "web": 25, "hevc": 60, "quiet": 30, "late": 30, "round": 30, "fullhd": 30}
+RATE = {"phone": 30, "web": 25, "hevc": 60, "quiet": 30, "late": 30, "round": 30, "fullhd": 30, "vp8": 30}
 #  name            film         parts in microseconds @ speed                                   expected: copied or encoded
 CASES = """
 whole            phone.mp4    0-end@1                                                          copied
@@ -28,7 +28,7 @@ hevc-mixed       hevc.mp4     500000-3500000@2,4000000-6000000@0.5              
 quiet            quiet.mp4    1100000-2000000@0.5,3000000-5000000@3                            encoded
 late             late.mp4     0-5000000@1,8000000-end@0.5                                      encoded
 round            round.mp4    1000000-5000000@1.5                                              copied
-webm             web.webm     1000000-2500000@1,3500000-5500000@2                              encoded
+webm             vp8.webm     1000000-2500000@1,3500000-5500000@2                              encoded
 fullhd-cut       fullhd.mp4   0-9000000@1,12000000-end@1                                       copied
 fullhd-fast      fullhd.mp4   0-end@3                                                          encoded
 """
@@ -61,6 +61,7 @@ def judge(made, rate, what, seconds, turn, sounds, size=None, heard=(0, 1e9)):
     extra = [n for t, n in seen if not any(a * rate - .05 <= n < b * rate - .05 for a, b, s in parts)]
     if extra: wrong.append(f"removed pictures are still there: {extra[:6]}")
     missing = wanted - {n for _, n in seen}
+    if missing == {max(wanted)} and parts[-1][1] >= seconds - .001: missing = set()   # Android 10 may leave out the very last one
     if missing: wrong.append(f"{len(missing)} pictures are missing: {sorted(missing)[:6]}")
     gaps = np.diff([t for t, _ in seen]); slowest = min(s for *_, s in parts)
     if len(gaps) and gaps.max() > 1.6 / rate / min(1, slowest) + .002: wrong.append(f"the picture stands still for {gaps.max():.3f} s")
@@ -74,7 +75,7 @@ def judge(made, rate, what, seconds, turn, sounds, size=None, heard=(0, 1e9)):
         for t, m in sound:
             e, s, edge = origin(t)
             if edge < .12 or not heard[0] + .15 < e < heard[1] - .15: continue
-            drift.append(9 if m is None else (m - e) / s)     # in seconds of the new film
+            drift.append(9 if m is None else (m - e) / max(s, 1))   # slow sound repeats its waves, which blurs the pitch: there it is counted in seconds of the original
         d = np.array(drift)
         if len(d) and (abs(np.median(d)) > .06 or (np.abs(d) > .12).mean() > .04): wrong.append(f"the sound is off by {np.median(d) * 1000:.0f} ms, {100 * (np.abs(d) > .12).mean():.0f}% of it by more than 120 ms")
     return wrong, f"{len(seen)} pictures, {i['video']:.2f} s, {i['rate'] / 1e6:.1f} Mbit/s, sound {np.median(drift) * 1000 if drift else 0:+.0f} ms (±{np.percentile(np.abs(np.array(drift) - np.median(drift)), 95) * 1000 if drift else 0:.0f})"

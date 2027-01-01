@@ -41,9 +41,11 @@ class Film(private val context: Context, val uri: Uri) {
             val times = ArrayList<Long>()
             while (times.size < 90 && source.sampleTrackIndex >= 0) { times += source.sampleTime; if (!source.advance()) break }
             if (times.size < 2) throw Trouble("This video is too short.")
-            first = times.min()
-            rate = ((times.size - 1) * 1e6 / (times.max() - first).coerceAtLeast(1)).coerceIn(1.0, 960.0)
             shuffled = times.zipWithNext().any { (a, b) -> b < a }
+            // Of shuffled pictures the last ones read are not complete yet.
+            val shown = times.sorted().let { if (shuffled && it.size > 20) it.dropLast(8) else it }
+            first = shown.first()
+            rate = ((shown.size - 1) * 1e6 / (shown.last() - first).coerceAtLeast(1)).coerceIn(1.0, 960.0)
         } finally { source.release() }
         video = format
         mime = format.getString(MediaFormat.KEY_MIME)!!
@@ -52,7 +54,7 @@ class Film(private val context: Context, val uri: Uri) {
         sound = open("audio/")?.let { (source, format) -> source.release(); format }
         fun number(format: MediaFormat?, key: String) = if (format?.containsKey(key) == true) (format.getNumber(key) ?: 0).toLong() else 0L
         turned = (number(video, MediaFormat.KEY_ROTATION).toInt() % 360 + 360) % 360
-        micros = maxOf(number(video, MediaFormat.KEY_DURATION), number(sound, MediaFormat.KEY_DURATION))
+        micros = number(video, MediaFormat.KEY_DURATION).takeIf { it > 0 } ?: number(sound, MediaFormat.KEY_DURATION)   // sound often runs on for a moment
         if (micros <= 0) throw Trouble("This video has no length. It may be damaged.")
         val size = runCatching { context.contentResolver.openFileDescriptor(uri, "r")!!.use { it.statSize } }.getOrDefault(0)
         bitrate = (size.coerceAtLeast(0) * 8e6 / micros).toInt()

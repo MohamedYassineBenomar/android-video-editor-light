@@ -42,7 +42,7 @@ def make(folder):
     film(folder / "quiet.mp4", 6, 30, (640, 360), [*PHONE, "-g", "30"])
     film(folder / "late.mp4", 10, 30, (640, 360), [*PHONE, "-g", "300"], aac, late=1.0, heard=6)
     film(folder / "round.mp4", 6, 30, (640, 360), [*PHONE, "-g", "30"], ["-c:a", "aac", "-b:a", "320k"], channels=6)
-    film(folder / "web.webm", 6, 30, (640, 360), ["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "3M", "-g", "60"], ["-c:a", "libopus"])
+    film(folder / "vp8.webm", 6, 30, (640, 360), ["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "3M", "-g", "60"], ["-c:a", "libopus"])
     film(folder / "fullhd.mp4", 30, 30, (1920, 1080), ["-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-g", "30", "-b:v", "17M"], aac)
 
 def about(path):

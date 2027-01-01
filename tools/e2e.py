@@ -124,10 +124,11 @@ n = len(results()); tap("^Save"); said = wait_done(n + 1); note(r"^Saved in your
 check("saved at once", said and said[1] == "copied" and said[3] == "0-3000000@1.0,5000000-12000000@1.0", said)
 
 # the preview jumps over the hole
-go(2.4 / 12); a = now(); tap("^Play$"); time.sleep(2.5); tap("^Picture$"); b = now(); check("the preview leaves it out", b > 4.95 and a < 2.6, f"{a} -> {b}"); shot("8-preview")
+go(2.4 / 12); a = now(); x1, y1, x2, y2 = find("^Picture$")[1]; middle = f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}"; began = time.time(); shell(middle); time.sleep(1.5); shell(middle); took = time.time() - began; b = now()
+check("the preview leaves it out", 4.95 < b < a + 2 + took + .5 and a < 2.6, f"{a} -> {b} in {took:.1f} s"); shot("8-preview")
 
 # speed: the end three times as fast, the start ten times as slow, then straight into the story
-go(10 / 12); tap("^Speed 3×$"); go(1.4 / 12); tap("^Speed 0.1×$"); note("New length 0:32.33", "length with speeds"); shot("9-speeds")
+go(10 / 12); tap("^3×$"); go(1.4 / 12); tap("^0.1×$"); note("New length 0:32.33", "length with speeds"); shot("9-speeds")
 n = len(results()); before = len(made()); tap("^Instagram Story$"); time.sleep(.3); shot("10-saving"); said = wait_done(n + 1); time.sleep(3); shot("11-story"); judge("speeds", film, said)
 size = re.findall(r" (\d+) ", shell(f"stat -c ' %s ' '{ALBUM}/{made()[0]}'")); gram = re.findall(r"FakeGram: (.*)", adb("logcat", "-d", "-s", "FakeGram"))
 check("the story got the whole film", gram and gram[-1].startswith(f"StoryShareHandlerActivity got {size[0]} bytes video/mp4"), f"{gram} {size}")
@@ -139,7 +140,7 @@ tap("^Share$"); time.sleep(3); shot("12-share"); check("share sheet", "ResolverA
 # undo everything, then an exact cut: picture by picture, and by sliding on the picture
 for _ in range(5): tap("^Undo$")
 note("Slide on the picture", "undo")
-go(6 / 12); a = now(); tap("^One picture on$"); tap("^One picture on$"); b = now(); tap("^One picture back$"); c = now(); check("picture by picture", .05 < b - a < .09 and .02 < b - c < .05, f"{a} {b} {c}")
+go(6 / 12); a = now(); tap("^One picture on$"); tap("^One picture on$"); b = now(); tap("^One picture back$"); c = now(); check("picture by picture", .05 < b - a < .08 and .02 < b - c < .05, f"{a} {b} {c}")
 x1, y1, x2, y2 = find("^Picture$")[1]; shell(f"input swipe {(x1 + x2) // 2} {(y1 + y2) // 2} {(x1 + x2) // 2 + (x2 - x1) // 4} {(y1 + y2) // 2} 700"); time.sleep(1); d = now(); check("slide on the picture", .6 < d - c < 1.1, f"{c} -> {d}"); shot("13-exact")
 tap("^Cut here$"); go(2 / 12); tap("^Remove$"); tap("^Sound$"); note("^No sound$", "no sound")
 n = len(results()); tap("^Save"); said = wait_done(n + 1); judge("exact", film, said); check("encoded", said and said[1] == "encoded", said)
@@ -149,7 +150,7 @@ tap("^No sound$"); tap("^Undo$"); tap("^Undo$"); tap("^Undo$"); tap("^Undo$"); p
 n = len(results()); tap("^Save"); said = wait_done(n + 1); judge("pulled", film, said)
 
 # a long film: cancel, and leave the app while it saves
-put(long, "party.mp4"); share("party.mp4"); tap("^Speed 0.5×$"); tap("^Undo$"); tap("^Speed 3×$"); before = len(made()); n = len(results())
+put(long, "party.mp4"); share("party.mp4"); tap("^0.5×$"); tap("^Undo$"); tap("^3×$"); before = len(made()); n = len(results())
 tap("^Save"); time.sleep(1); shot("15-long"); tap("^Cancel$", 20); check("cancel", bool(find("^Save", 30)) and len(made()) <= before and "pending" not in shell(f"ls -a '{ALBUM}'"), shell(f"ls -a '{ALBUM}'").split())
 tap("^Save"); time.sleep(1); shell("input keyevent KEYCODE_HOME"); said = wait_done(n + 1); judge("left", long, said)
 shell(f"am start -W -n {APP}/.MainActivity"); note(r"^Saved in your gallery in", "still there")

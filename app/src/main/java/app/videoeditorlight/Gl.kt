@@ -15,7 +15,10 @@ class Gl(window: Surface) : AutoCloseable {
     private val context: android.opengl.EGLContext
     private val surface: android.opengl.EGLSurface
     private val program: Int
+    private val place: Int
     private val matrixAt: Int
+    /** GL only remembers where these lie. Kept here, or the memory clean-up takes them away in the middle of a film and the picture freezes. */
+    private val corners = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)); position(0) }
     val picture: Int
 
     init {
@@ -42,15 +45,15 @@ class Gl(window: Surface) : AutoCloseable {
         check(linked[0] != 0) { "shader: " + glGetProgramInfoLog(program) }
         glUseProgram(program)
         matrixAt = glGetUniformLocation(program, "film")
-        val place = glGetAttribLocation(program, "place")
-        val corners = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)); position(0) }
-        glEnableVertexAttribArray(place); glVertexAttribPointer(place, 2, GL_FLOAT, false, 0, corners)
+        place = glGetAttribLocation(program, "place")
+        glEnableVertexAttribArray(place)
     }
 
     /** Draws the current picture and hands it to the encoder. */
     fun draw(matrix: FloatArray, w: Int, h: Int, micros: Long) {
         glViewport(0, 0, w, h)
         glUniformMatrix4fv(matrixAt, 1, false, matrix, 0)
+        glVertexAttribPointer(place, 2, GL_FLOAT, false, 0, corners)
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
         glGetError().let { check(it == GL_NO_ERROR) { "GL error $it" } }
         EGLExt.eglPresentationTimeANDROID(display, surface, micros * 1000)

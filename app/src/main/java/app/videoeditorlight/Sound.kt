@@ -163,6 +163,8 @@ private class Aac(val rate: Int, private val channels: Int, private val sink: Si
     private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
     private val info = MediaCodec.BufferInfo()
     private var count = 0L
+    /** Android's AAC encoder puts this much silence before the sound. It is taken away again, or the sound would be 43 ms late. */
+    private val late = 2048L
     /** Nothing is taken beyond this moment. */
     var limit = Long.MAX_VALUE
 
@@ -185,6 +187,7 @@ private class Aac(val rate: Int, private val channels: Int, private val sink: Si
     fun fill() { while (count < limit) put(ShortArray(min(limit - count, 4096L).toInt() * channels)) }
 
     fun finish() {
+        limit = count + late; fill()
         feed(MediaCodec.BUFFER_FLAG_END_OF_STREAM) { 0 }
         var tries = 0
         while (!drain(10_000)) if (++tries > 1500) throw Trouble("The phone's sound writer stopped answering. Try again.")
@@ -210,7 +213,9 @@ private class Aac(val rate: Int, private val channels: Int, private val sink: Si
             if (slot == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) { Log.i(TAG, "sound ${codec.outputFormat}"); sink.sound(codec.outputFormat); continue }
             if (slot < 0) return false
             val last = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-            if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.presentationTimeUs >= 0) {
+            info.presentationTimeUs -= late * 1_000_000 / rate
+            if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.presentationTimeUs > -1000) {
+                info.presentationTimeUs = max(0, info.presentationTimeUs)
                 info.flags = MediaCodec.BUFFER_FLAG_KEY_FRAME
                 sink.write(false, codec.getOutputBuffer(slot)!!, info)
             }

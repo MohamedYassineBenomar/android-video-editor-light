@@ -35,6 +35,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RenderersFactory
@@ -61,6 +62,7 @@ const val ACCENT = 0xFF4ADEB0.toInt()
 const val YELLOW = 0xFFFFD54A.toInt()
 const val RED = 0xFFFF6B6B.toInt()
 val BOLD: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+private const val NONE = -1L
 private val SPEEDS = floatArrayOf(.1f, .25f, .5f, 1f, 1.5f, 2f, 3f)
 
 /** What lies on the table. Stays while the app is alive, also when the screen is closed. */
@@ -96,6 +98,7 @@ class MainActivity : Activity() {
     private val tools = ArrayList<View>()
     private var player: ExoPlayer? = null
     private var shown = false
+    private var stepped = NONE                               // the picture that was left by a step
     @Volatile private var picture = -1L                      // the time of the picture on the screen
     private val dp by lazy { resources.displayMetrics.density }
     private fun dp(n: Int) = (n * dp).roundToInt()
@@ -202,7 +205,9 @@ class MainActivity : Activity() {
             MediaCodecAudioRenderer(this, MediaCodecSelector.DEFAULT, handler, audio)) }
         val files = ProgressiveMediaSource.Factory(DefaultDataSource.Factory(this), ExtractorsFactory { arrayOf<Extractor>(
             Mp4Extractor(SubtitleParser.Factory.UNSUPPORTED), FragmentedMp4Extractor(SubtitleParser.Factory.UNSUPPORTED), MatroskaExtractor(SubtitleParser.Factory.UNSUPPORTED)) })
-        player = ExoPlayer.Builder(this, renderers, files).build().apply {
+        // The film lies on the phone: a few seconds ready in memory are plenty.
+        val light = DefaultLoadControl.Builder().setBufferDurationsMs(2000, 5000, 100, 200).setTargetBufferBytes(6 shl 20).setPrioritizeTimeOverSizeThresholds(false).build()
+        player = ExoPlayer.Builder(this, renderers, files).setLoadControl(light).build().apply {
             setAudioAttributes(AudioAttributes.DEFAULT, true)
             setVideoFrameMetadataListener { time, _, _, _ -> picture = time }
             setVideoSurfaceView(screen.surface)
@@ -235,6 +240,7 @@ class MainActivity : Activity() {
             } else if (p.playbackParameters.speed != part.speed) p.playbackParameters = PlaybackParameters(part.speed)
             select(i)
         } else if (p.playWhenReady) p.pause()                // the end
+        else if (stepped != NONE && picture != stepped) { stepped = NONE; Desk.at = picture }   // the next picture has come: say its own time
         val image = if (playing) R.drawable.ic_pause else R.drawable.ic_play
         if (playButton.tag != image) { playButton.tag = image; playButton.setImageResource(image); playButton.contentDescription = if (playing) "Pause" else "Play" }
         place()
@@ -250,6 +256,7 @@ class MainActivity : Activity() {
         val p = player ?: return
         val edit = Desk.edit ?: return
         if (Work.busy) return
+        stepped = NONE
         if (playing) { p.pause(); return }
         if (p.playbackState == Player.STATE_ENDED || edit.parts.none { !it.off && it.to > Desk.at + 100_000 }) seek(edit.kept.firstOrNull()?.from ?: return)
         p.play()
@@ -260,6 +267,7 @@ class MainActivity : Activity() {
     /** The user looks for a moment. */
     private fun scrub(time: Long, done: Boolean) {
         if (Work.busy) return
+        stepped = NONE
         player?.apply { if (playWhenReady) pause(); if (isScrubbingModeEnabled == done) setScrubbingModeEnabled(!done) }
         seek(time)
         Desk.edit?.let { select(it.at(Desk.at)) }
@@ -271,6 +279,7 @@ class MainActivity : Activity() {
         player?.pause()
         val now = moment()
         scrub(if (pictures > 0) now + 1000 else now - (1.5e6 / film.rate).toLong(), true)
+        stepped = now
     }
 
     /** The exact time of the picture on the screen. */
